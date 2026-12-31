@@ -1,0 +1,16 @@
+capability: 3d.texture.bake
+version: 1.0.0
+summary: Bake a 3D model's colour, ambient occlusion (the soft shade of its own shape), roughness and metallic values into texture maps on one layout, for game engines, the web and AR.
+inputs:
+  mesh: { type: Mesh, primary: true, description: "GLB, glTF that holds everything inside, OBJ without external materials, STL or PLY; bones, movements and almost everything else in a GLB stay as they are" }
+outputs:
+  mesh: { type: Mesh, primary: true, description: "a GLB whose colour, occlusion, roughness and metallic come from the baked maps; its materials are not merged" }
+  maps: { type: Archive, description: "a ZIP with base_color.png, occlusion.png, roughness.png and metallic.png" }
+settings:
+  size:    { type: integer, minimum: 128, maximum: 4096, default: 1024, description: "width and height of each map in pixels" }
+  layout:  { type: string, enum: [auto, keep, new], default: auto, description: "auto keeps the model's own layout when it is clean and makes a new one otherwise; keep uses it as it is, or stops where it cannot be used; new always makes one" }
+  gap:     { type: integer, minimum: 1, maximum: 64, default: 16, description: "pixels between two pieces of a new layout, fewer where there is no room for them; the margin drawn around each piece is half of it, with a kept layout as well" }
+  quality: { type: string, enum: [draft, fast, clean, finest], default: clean, description: "how smooth the occlusion is; each level uses four times as many rays as the one before; most models need no more than clean, and finest takes about four times as long as clean for the occlusion" }
+  reach:   { type: number, minimum: 0.01, maximum: 1, default: 0.1, description: "how far the occlusion looks for nearby surfaces, as a share of the model's size" }
+  near:    { type: number, minimum: 0, maximum: 0.01, default: 0.0001, description: "parts closer together than this share of the model's size do not shade each other, as with decals and painted lines" }
+deterministic: true

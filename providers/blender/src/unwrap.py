@@ -1,4 +1,5 @@
 """Lay the surface of a 3D model out flat, so that one picture can cover all of it."""
+import functools
 import math
 import os
 import tempfile
@@ -343,40 +344,15 @@ def _material(picture, clear, work):
     tree = material.node_tree
     tree.nodes.clear()
     exit = tree.nodes.new("ShaderNodeOutputMaterial")
-
-    def join(kind, *sources, **settings):
-        node = tree.nodes.new(kind)
-        for name, value in settings.items():
-            setattr(node, name, value)
-        inputs = [slot for slot in node.inputs if slot.enabled]
-        for slot, source in zip(inputs, sources):
-            if isinstance(source, (int, float)):
-                slot.default_value = source
-            elif source:
-                tree.links.new(source, slot)
-        return [slot for slot in node.outputs if slot.enabled]
-
+    join = functools.partial(_join, tree)
     colour = join("ShaderNodeVertexColor", layer_name="tint")[0]
     alpha = join("ShaderNodeVertexColor", layer_name="clear")[0]
     if picture:
-        content, (across, down), sharp = picture
-        path = os.path.join(work, f"picture{len(os.listdir(work))}")
-        with open(path, "wb") as f:
-            f.write(content)
-        try:
-            image = bpy.data.images.load(path)
-            image.pack()
-        except RuntimeError:
-            image = None
-        if image is None or not image.size[0]:
-            raise Unreadable("a picture of this model is missing or damaged", "model.missing-files", "export it as glb with its pictures inside")
+        image, ways, sharp = picture
+        if not isinstance(image, bpy.types.Image):      # the bake hands over one that many materials share
+            image = _load(image, work)
         image.alpha_mode = "CHANNEL_PACKED"         # the colour under a see-through part stays as it is
-        place = join("ShaderNodeUVMap", uv_map="before")[0]
-        if across != down:      # Blender knows only one way for both directions
-            x, y, _ = join("ShaderNodeSeparateXYZ", place)
-            place = join("ShaderNodeCombineXYZ", _go_on(join, x, across), _go_on(join, y, down))[0]
-        kind = {33071: "EXTEND", 33648: "MIRROR"}.get(across, "REPEAT") if across == down else "EXTEND"
-        drawn = join("ShaderNodeTexImage", place, extension=kind, interpolation="Closest" if sharp else "Linear", image=image)
+        drawn = _look_up(join, image, ways, sharp, "before")
         colour = join("ShaderNodeVectorMath", colour, drawn[0], operation="MULTIPLY")[0]
         if clear:
             alpha = join("ShaderNodeMath", alpha, drawn[1], operation="MULTIPLY")[0]
@@ -386,6 +362,47 @@ def _material(picture, clear, work):
         tree.links.new(source, glow.inputs["Color"])
     exit.name = "exit"
     return material
+
+
+def _join(tree, kind, *sources, **settings):
+    """Add a node, fill its inputs with numbers or other outputs, and return its outputs."""
+    node = tree.nodes.new(kind)
+    for name, value in settings.items():
+        setattr(node, name, value)
+    inputs = [slot for slot in node.inputs if slot.enabled]
+    for slot, source in zip(inputs, sources):
+        if isinstance(source, (int, float)):
+            slot.default_value = source
+        elif source:
+            tree.links.new(source, slot)
+    return [slot for slot in node.outputs if slot.enabled]
+
+
+def _load(content, work):
+    """Open the file of a picture as colours. Whoever reads other values from it says so."""
+    path = os.path.join(work, f"picture{len(os.listdir(work))}")
+    with open(path, "wb") as f:
+        f.write(content)
+    try:
+        image = bpy.data.images.load(path)
+        image.colorspace_settings.name = "sRGB"     # glTF says so, and to ignore what a picture says of its colours
+        image.pack()
+    except RuntimeError:
+        image = None
+    if image is None or not image.size[0]:
+        raise Unreadable("a picture of this model is missing or damaged", "model.missing-files", "export it as glb with its pictures inside")
+    return image
+
+
+def _look_up(join, image, ways, sharp, layer):
+    """The colour and the opacity of a picture at the places of this layer."""
+    across, down = ways
+    place = join("ShaderNodeUVMap", uv_map=layer)[0]
+    if across != down:      # Blender knows only one way for both directions
+        x, y, _ = join("ShaderNodeSeparateXYZ", place)
+        place = join("ShaderNodeCombineXYZ", _go_on(join, x, across), _go_on(join, y, down))[0]
+    kind = {33071: "EXTEND", 33648: "MIRROR"}.get(across, "REPEAT") if across == down else "EXTEND"
+    return join("ShaderNodeTexImage", place, extension=kind, interpolation="Closest" if sharp else "Linear", image=image)
 
 
 def _go_on(join, value, how):

@@ -1,4 +1,6 @@
-"""Blender provider: speaks provider-protocol@1, renders 3D models with the Cycles path tracer, lays their surface out flat and rebuilds it."""
+"""Blender provider: speaks provider-protocol@1, renders 3D models with the Cycles path tracer, lays their surface
+out flat, rebuilds it and bakes their look into texture maps."""
+import contextlib
 import io
 import json
 import logging.handlers
@@ -23,6 +25,8 @@ SAMPLES = {"still": 32, "frame": 8}      # rays for each pixel; with denoising, 
 MOST_PIXELS = 4096 * 4096
 MOST_FACES = 1_000_000
 MOST_TRIANGLES = 5_000_000
+LARGEST_MAPS = 4096         # as in the contract of 3d.texture.bake
+TOO_FEW = 4                 # times fewer pixels than a part had, half the sharpness each way: the reply tells of more
 # Degrees around the model from its front, and above the ground.
 VIEWS = {"three-quarter": (35, 20), "front": (0, 0), "right": (90, 0), "back": (180, 0), "left": (270, 0), "top": (0, 90), "bottom": (0, -90)}
 DAMAGED = "some corners of this model have no place"
@@ -87,26 +91,16 @@ def unwrap_model(path, settings, out_dir, painting=None):
     size = settings["size"]
     _load_blender()
     painting = _read_painting(painting) if painting else None
-    import glb
     import unwrap       # needs Blender
     bpy.ops.wm.read_factory_settings(use_empty=True)
     with tempfile.TemporaryDirectory(dir=out_dir) as work:
-        try:
-            model = glb.Model(path if glb.is_gltf(path) else _as_glb(path, os.path.join(work, "opened.glb")))
-            faces = sum(len(part.corners) for part in model.parts)
-            if faces > MOST_FACES:
-                raise Stop("model.too-large", f"{faces} triangles are too many to lay out", "make the model lighter with 3d.mesh.decimate first")
-            shape = unwrap.Shape(model.parts) if faces else None
-            if shape is None or not len(shape.corners) or not np.ptp(shape.points, 0).max() > 0:
-                raise Stop("model.nothing-to-draw", "there are no surfaces in this model, only points, lines or nothing at all", "export it again as a mesh")
+        with _damaged():
+            model, shape, faces = _read_model(path, work)
+            model.vet_moving()
             thing, flat, pieces, gap = unwrap.lay_out(shape, settings["pieces"], size, settings["gap"])
             if flat is None:
                 raise Stop("model.too-many-pieces", "this model falls into too many pieces for a picture of this size", "choose a larger size or fewer pieces")
             colour, clear = unwrap.redraw(shape, thing, model, size, max(1, gap // 2))
-        except glb.Unreadable as exc:
-            raise Stop(exc.code, str(exc), exc.fix) from None
-        except (AttributeError, KeyError, IndexError, TypeError, ValueError, RecursionError) as exc:
-            raise Stop("model.unreadable", f"this model is damaged: {type(exc).__name__}: {exc}", "download or export it again") from exc
         picture = unwrap.draw_checker(size) if settings["look"] == "checker" else Image.fromarray(colour)
         if painting:
             if clear is None and painting.mode == "RGBA":       # where nothing is painted, the old colours show
@@ -119,7 +113,9 @@ def unwrap_model(path, settings, out_dir, painting=None):
         unwrap.draw_layout(flat, size).save(staged["layout.png"])
         with open(staged["picture.png"], "rb") as f:
             places = shape.every(flat) * (1, -1) + (0, 1)       # glTF counts from the top
-            model.write(staged["model.glb"], np.split(places, np.cumsum([len(part.corners) for part in model.parts])[:-1]), f.read())
+            ends = np.cumsum([len(part.corners) for part in model.parts])[:-1]
+            with _while_writing():      # a short carried list is found here, not before, and is the model's fault
+                model.write(staged["model.glb"], np.split(places, ends), f.read())
         outs = {name: os.path.join(out_dir, name) for name in staged}
         for name, out in outs.items():
             os.replace(staged[name], out)
@@ -177,10 +173,233 @@ def remesh_model(path, settings, out_dir):
             "report": {"path": notes, "format": "json", "props": {"format": "json", **report}}}
 
 
-def _as_glb(path, copy):
+def bake_model(path, settings, out_dir):
+    size = settings["size"]
+    _load_blender()
+    import bake         # needs Blender
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    with tempfile.TemporaryDirectory(dir=out_dir) as work:
+        with _damaged():
+            model, shape, faces = _read_model(path, work, bake.check_files)
+            _refuse_animated(model)         # a movement that changes a baked value would apply it twice
+            if not bake._is_drawn(model, shape).any():
+                raise _no_surfaces()
+            pictures = bake.check_pictures(model)
+            flat, places, gap, props = _choose_layout(model, shape, settings)
+            if props["layout"] == "new":        # with a kept one the writer reads no other picture
+                model.vet_moving(baked=True)
+            drawn, spots = bake.without_lines(model, shape, flat)
+            thing, order, meshes = bake.stage(model, drawn, spots)
+            clear = bake.dress(meshes, order, model, drawn, work, settings["near"])
+        must = bake.covers(spots, size, bake.INSET) > 0
+        if not must.any():      # Blender draws a pixel even for a point, but then no check could find a bad bake
+            raise Stop("model.nothing-to-draw", "no surface of this model is large enough for a pixel of the maps",
+                       "choose a larger size, or export it again as a mesh"
+                       + (", or choose the layout auto or new" if settings["layout"] == "keep" else ""))
+        rays = bake.RAYS[settings["quality"]]
+        maps = bake.maps(thing, size, max(1, gap // 2), must, clear, rays, settings["reach"])
+        tiny, share = bake.tiny(model, shape, drawn, flat, size)
+        notes = [_replaced(model, shape, settings, props), _mixed(model, drawn, spots, settings),
+                 _blurred(bake.detail(model, drawn, spots, pictures), size), _too_small(tiny, share, size)]
+        notes = [note for note in notes if note]        # the other values of the reply are not printed
+        files = {name: _as_png(rows) for name, rows in maps.items()}
+        packed = _as_png(np.dstack([maps[name] for name in ("occlusion", "roughness", "metallic")]))
+        staged = {name: os.path.join(work, name) for name in ("model.glb", "maps.zip")}
+        with zipfile.ZipFile(staged["maps.zip"], "w") as archive:       # PNG is compressed already
+            for name, data in files.items():
+                entry = zipfile.ZipInfo(f"{name}.png")
+                entry.create_system = 3         # else it names the system, and Windows gives other bytes
+                archive.writestr(entry, data)
+        with _while_writing():      # a short carried list is found here, not before, and is the model's fault
+            model.write(staged["model.glb"], places, files["base_color"], packed, kept=props["layout"] == "kept")
+        outs = {name: os.path.join(out_dir, name) for name in staged}
+        for name, out in outs.items():
+            os.replace(staged[name], out)
+    return {"mesh": {"path": outs["model.glb"], "format": "glb",
+                     "props": {"faces": faces, "size": size, **props,
+                               "samples": rays, "tiny_pieces": tiny, "tiny_share": share,
+                               "format": "glb", **({"warnings": notes} if notes else {})}},
+            "maps": {"path": outs["maps.zip"], "format": "zip",
+                     "props": {"files": len(files), "width": size, "height": size}}}
+
+
+def _choose_layout(model, shape, settings):
+    """The file's own first layout or a new one, as the setting says: auto keeps a clean one.
+
+    Returns the places from the bottom left, those that go into the file for each part, the gap and what to report."""
+    import bake
+    import unwrap
+    size, keep = settings["size"], settings["layout"] == "keep"
+    flat, found = None, "a new layout was asked for"
+    if settings["layout"] != "new":
+        flat, found = bake.own_layout(model, shape, size, keep)
+    if flat is not None:        # the file's own numbers for every corner, so that no point is split
+        places = [model.spots(part, {})[part.corners] for part in model.parts]
+        pieces = int(shape.pieces(flat)[0].max()) + 1
+        return flat, places, settings["gap"], {"pieces": pieces, "layout": "kept", "shared_pixels": found}
+    if keep:
+        raise Stop("model.layout-unusable", found, "choose the layout auto or new")
+    copy, flat, pieces, gap = unwrap.lay_out(shape, "medium", size, settings["gap"])
+    if flat is None:
+        raise Stop("model.too-many-pieces", "this model falls into too many pieces for maps of this size",
+                   "choose a larger size")
+    bpy.data.meshes.remove(copy.data)       # the bake has an object of its own
+    places = shape.every(flat) * (1, -1) + (0, 1)       # glTF counts from the top
+    places = np.split(places, np.cumsum([len(part.corners) for part in model.parts])[:-1])
+    # no two pieces should share a pixel now, but the reply tells what is and not what should be
+    return flat, places, gap, {"pieces": pieces, "layout": "new", "shared_pixels": bake.shared_pixels(flat, size),
+                               "reason": found, "gap": gap}
+
+
+def _replaced(model, shape, settings, props):
+    """What to say when the model's own layout was not kept, or None."""
+    import bake
+    # A model without any layout has lost nothing, and with new the user asked for it.
+    if (settings["layout"] != "auto" or props["layout"] != "new"
+            or not any("TEXCOORD_0" in part.primitive["attributes"] for part in model.parts)):
+        return None
+    return (f"the model's own layout was replaced: {props['reason']}"
+            + "; to use the layout as it is, choose keep" * bake.can_be_kept(model, shape, settings["size"]))
+
+
+def _mixed(model, drawn, spots, settings):
+    """What to say when a layout kept on request puts parts with different materials on the same pixels, or None."""
+    import bake
+    mixed = bake.mixed_pixels(model, drawn, spots, settings["size"]) if settings["layout"] == "keep" else 0
+    return (bake._count(mixed, "pixel is", "pixels are") + " used by parts with different materials, so a part can show"
+            " the look of another; choose the layout auto or new") if mixed else None
+
+
+def _blurred(parts, size):
+    """What to say when the maps have far fewer pixels for a part than its own colour picture, or None.
+
+    parts is what bake.detail returned. Only the part that loses most is told."""
+    def times(size):        # a part without room still shows one pixel
+        return round(max((held / max(room * size ** 2, 1) for held, room in parts), default=0), 3)
+    if times(size) <= TOO_FEW:
+        return None
+    larger = [other for other in (2048, LARGEST_MAPS) if other > size]
+    enough = next((other for other in larger if times(other) <= TOO_FEW), None)
+    advice = (f"choose the size {enough} to keep most of it" if enough else
+              f"the size {LARGEST_MAPS} keeps more of it, but not all" if larger else
+              "even the largest size loses some of it")
+    # A corner that lies far outside by mistake gives a figure of many digits.
+    lost = f"about {times(size):.0f}" if times(size) <= 1000 else "more than 1000"
+    return (f"a part of this model gets {lost} times fewer pixels in the maps than its own colour picture has for it,"
+            f" so fine detail is lost; {advice}")
+
+
+def _too_small(tiny, share, size):
+    """What to say when pieces have no pixel of the maps, or None when they are hardly any of the surface."""
+    import bake
+    if share < bake.SLIGHT:
+        return None
+    return (bake._count(tiny, "piece", "pieces") + f", {share:.1%} of the surface, " + ("is" if tiny == 1 else "are")
+            + " too small for a pixel of the maps and may show the colour around"
+            + "; choose a larger size" * (size < LARGEST_MAPS))
+
+
+def _as_png(rows):
+    data = io.BytesIO()
+    Image.fromarray(rows).save(data, "PNG")
+    return data.getvalue()
+
+
+def _read_model(path, work, check=None):
+    """The model as its file holds it, its triangles as one mesh, and how many there are.
+
+    check looks at the pictures beside another kind of file before any is opened."""
+    import glb
+    import unwrap
+    model = glb.Model(path if glb.is_gltf(path) else _as_glb(path, os.path.join(work, "opened.glb"), check))
+    model.vet()         # refuse numbers the file does not have here, inside the guard, before the writer trusts them
+    faces = sum(len(part.corners) for part in model.parts)
+    if faces > MOST_FACES:
+        raise Stop("model.too-large", f"{faces} triangles are too many to lay out",
+                   "make the model lighter first, in a 3D program or, if it has no pictures, with 3d.mesh.decimate")
+    shape = unwrap.Shape(model.parts) if faces else None
+    if shape is None or not len(shape.corners) or not np.ptp(shape.points, 0).max() > 0:
+        raise _no_surfaces()
+    return model, shape, faces
+
+
+def _no_surfaces():
+    return Stop("model.nothing-to-draw", "there are no surfaces in this model, only points, lines or nothing at all",
+                "export it again as a mesh")
+
+
+# The material values the bake draws into the maps and then sets to a plain 1: a movement of one would apply it twice.
+# The spec-glossiness names are the matching ones the bake reads (diffuse into colour, glossiness into roughness); its
+# specularFactor is left alone, since the metallic map stays 0 for that kind of material.
+BAKED_VALUES = ("baseColorFactor", "metallicFactor", "roughnessFactor", "baseColorTexture", "metallicRoughnessTexture",
+                "occlusionTexture", "diffuseFactor", "diffuseTexture", "glossinessFactor", "specularGlossinessTexture")
+
+
+def _refuse_animated(model):
+    """Refuse a model whose movement changes a baked material value; it would be applied twice, once in the maps."""
+    baked = {part.primitive.get("material") for part in model.parts} - {None}    # _dress paints only a part's own look
+    for movement in model.json.get("animations", []):
+        for channel in movement.get("channels", []):
+            pointer = channel.get("target", {}).get("extensions", {}).get("KHR_animation_pointer", {}).get("pointer")
+            if pointer and _names_baked_value(pointer, baked):
+                raise Stop("model.animated-material",
+                           "a movement of this model changes a material value that the bake draws into the maps",
+                           "bake the model without that movement")
+
+
+def _names_baked_value(pointer, baked):
+    """Whether a glTF pointer names one of the baked values, inside a material a baked part uses."""
+    import glb
+    steps = pointer.split("/")
+    if len(steps) < 4 or steps[1] != "materials" or not steps[2].isdigit() or int(steps[2]) not in baked:
+        return False
+    rest = steps[3:]
+    if rest[0] == "pbrMetallicRoughness":
+        rest = rest[1:]
+    elif rest[0] == "extensions" and len(rest) > 1 and rest[1] == glb.OLD_KIND:
+        rest = rest[2:]
+    return bool(rest) and rest[0] in BAKED_VALUES
+
+
+@contextlib.contextmanager
+def _damaged():
+    """Whatever goes wrong while a file is read says that the file is damaged, not that this program is."""
+    import glb
+    try:
+        yield
+    except glb.Unreadable as exc:
+        raise _as_stop(exc) from None
+    except (AttributeError, KeyError, IndexError, TypeError, ValueError, RecursionError) as exc:
+        raise _as_stop(exc) from exc
+
+
+def _as_stop(exc):
+    """The reply a damaged file earns: the same words and fix whether the damage is met reading or writing."""
+    import glb
+    if isinstance(exc, glb.Unreadable):
+        return Stop(exc.code, str(exc), exc.fix)
+    return Stop("model.unreadable", f"this model is damaged: {type(exc).__name__}: {exc}",
+                "download or export it again")
+
+
+@contextlib.contextmanager
+def _while_writing():
+    """A glb.Unreadable the writer raises is a damaged model, and so are notes in it too deep to copy.
+
+    Any other fault there is this program's."""
+    import glb
+    try:
+        yield
+    except (glb.Unreadable, RecursionError) as exc:
+        raise _as_stop(exc) from None
+
+
+def _as_glb(path, copy, check=None):
     """Open any other kind of model and save it as GLB, with a light grey where it has no colour."""
     _open(path, "auto")
-    _dress((0.8, 0.8, 0.8, 1))
+    if check:
+        check()         # before _check_pictures, which decodes each picture to learn its size
+    _dress((0.8, 0.8, 0.8, 1), saved=True)
     _check_pictures()
     _corners()          # stops if there is no surface
     bpy.ops.export_scene.gltf(filepath=copy, export_format="GLB", use_mesh_edges=True, export_animations=False)
@@ -449,8 +668,11 @@ def _check_pictures():
                    "export it as glb with its pictures inside")
 
 
-def _dress(clay=(0.35, 0.35, 0.35, 1)):
-    """Give a model without materials the colours stored on its corners, which nothing shows otherwise, or a clay grey."""
+def _dress(clay=(0.35, 0.35, 0.35, 1), saved=False):
+    """Give a model without materials the colours stored on its corners, which nothing shows otherwise, or a clay grey.
+
+    With saved the model goes into a GLB, where a link to the opacity alone would mark a solid model as see-through. A
+    render always gets the link: without it a few pixels would come out one step different."""
     for thing in bpy.context.scene.objects:
         if thing.type != "MESH" or any(thing.data.materials):
             continue
@@ -461,9 +683,16 @@ def _dress(clay=(0.35, 0.35, 0.35, 1)):
             colour = material.node_tree.nodes.new("ShaderNodeVertexColor")
             colour.layer_name = thing.data.color_attributes[0].name
             material.node_tree.links.new(colour.outputs["Color"], skin["Base Color"])
-            material.node_tree.links.new(colour.outputs["Alpha"], skin["Alpha"])
+            if not saved or _has_clear_corners(thing.data.color_attributes[0].data):
+                material.node_tree.links.new(colour.outputs["Alpha"], skin["Alpha"])
         thing.data.materials.clear()
         thing.data.materials.append(material)
+
+
+def _has_clear_corners(colours):
+    values = np.empty(len(colours) * 4, np.float32)
+    colours.foreach_get("color", values)
+    return (values[3::4] < 1).any()
 
 
 def _surfaces():
@@ -607,7 +836,7 @@ def _visible(scene, ground, work):
 
 
 HANDLERS = {"3d.mesh.remesh": remesh_model, "3d.render.frames": render_frames, "3d.render.still": render_still,
-            "3d.uv.unwrap": unwrap_model}
+            "3d.texture.bake": bake_model, "3d.uv.unwrap": unwrap_model}
 
 
 def invoke(params):
