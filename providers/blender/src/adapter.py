@@ -190,20 +190,26 @@ def bake_model(path, settings, out_dir):
                 model.vet_moving(baked=True)
             drawn, spots = bake.without_lines(model, shape, flat)
             thing, order, meshes = bake.stage(model, drawn, spots)
-            clear = bake.dress(meshes, order, model, drawn, work, settings["near"])
-        must = bake.covers(spots, size, bake.INSET) > 0
-        if not must.any():      # Blender draws a pixel even for a point, but then no check could find a bad bake
+            clear, plain = bake.dress(meshes, order, model, drawn, work, settings["near"], settings["reach"])
+        looks = bake.picture_looks(bake.PASSES[settings["quality"]])
+        # Blender draws a pixel even for a point, but then no check could find a bad bake. The passes look beside the
+        # middles of the pixels, so a surface can also lie between all points where they look.
+        if not (bake.covers(spots, size, bake.INSET).any() and any(
+                bake.covers(spots + np.divide(look.move, size), size, bake.INSET).any() for look in looks)):
             raise Stop("model.nothing-to-draw", "no surface of this model is large enough for a pixel of the maps",
                        "choose a larger size, or export it again as a mesh"
                        + (", or choose the layout auto or new" if settings["layout"] == "keep" else ""))
         rays = bake.RAYS[settings["quality"]]
-        maps = bake.maps(thing, size, max(1, gap // 2), must, clear, rays, settings["reach"])
+        files, kept = {}, {}
+        for name, rows in bake.maps(thing, size, max(1, gap // 2), clear, plain, looks, rays):
+            files[name] = _as_png(rows)         # at once, since the numbers of all maps together take much memory
+            if name != "base_color":
+                kept[name] = rows
         tiny, share = bake.tiny(model, shape, drawn, flat, size)
         notes = [_replaced(model, shape, settings, props), _mixed(model, drawn, spots, settings),
                  _blurred(bake.detail(model, drawn, spots, pictures), size), _too_small(tiny, share, size)]
         notes = [note for note in notes if note]        # the other values of the reply are not printed
-        files = {name: _as_png(rows) for name, rows in maps.items()}
-        packed = _as_png(np.dstack([maps[name] for name in ("occlusion", "roughness", "metallic")]))
+        packed = _as_png(np.dstack([kept[name] for name in ("occlusion", "roughness", "metallic")]))
         staged = {name: os.path.join(work, name) for name in ("model.glb", "maps.zip")}
         with zipfile.ZipFile(staged["maps.zip"], "w") as archive:       # PNG is compressed already
             for name, data in files.items():

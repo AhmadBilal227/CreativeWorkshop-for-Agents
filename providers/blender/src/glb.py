@@ -15,15 +15,23 @@ KINDS = {5120: "<i1", 5121: "<u1", 5122: "<i2", 5123: "<u2", 5125: "<u4", 5126: 
 WIDTHS = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT2": 4, "MAT3": 9, "MAT4": 16}
 TRIANGLES, STRIP, FAN = 4, 5, 6
 PACKED = ("KHR_draco_mesh_compression", "EXT_meshopt_compression", "KHR_meshopt_compression")
+# Nobody sees a movement smaller than this: a share of the model's longest side, degrees, a share of the scale.
+STILL_MOVE, STILL_TURN, STILL_SCALE = 1e-4, 0.1, 0.001
+UNMOVED = {"translation": (0, 0, 0), "rotation": (0, 0, 0, 1), "scale": (1, 1, 1)}     # for a node that is silent
 # Extensions in which every number that points to a picture or to data is found below. Others may hold more of them.
 KNOWN = ("EXT_texture_webp", "EXT_texture_avif", "EXT_mesh_gpu_instancing")
 VARIANTS, OLD_KIND = "KHR_materials_variants", "KHR_materials_pbrSpecularGlossiness"
 GLASS = "KHR_materials_transmission"
+LAMP = "KHR_materials_emissive_strength"
+MOST_POWER = float(np.finfo(np.float32).max)        # of a lamp: other programs read it as a number of 32 bits
 
 # What a material says about its surface besides its colour. With glossy, the old kind of material, rough and shine tell
 # how glossy it is instead. shine and shade point to pictures or are None, cutoff is None unless it cuts holes.
 # passes is the share of the light that goes through it as through glass, and glass a picture for that or None.
-Matter = collections.namedtuple("Matter", "rough metal strength shine shade glossy cutoff passes glass")
+# bumps and glow point to pictures or are None, and height is the scale of the bumps. light is what the picture of the
+# glow is multiplied by, and power the strength that stays in the material, or None where the file names none.
+Matter = collections.namedtuple("Matter", "rough metal strength shine shade glossy cutoff passes glass "
+                                          "bumps height glow light power")
 
 
 class Unreadable(ValueError):
@@ -122,29 +130,91 @@ class Model:
     def _places(self):
         """Where the first copy of each mesh stands. One that bones place has no place of its own."""
         first = {mesh: copies[0] for mesh, copies in self.stands().items()}
-        return {mesh: np.eye(4) if held else place for mesh, (place, held) in first.items()}
+        return {mesh: np.eye(4) if held else place for mesh, (place, held, _) in first.items()}
 
     def stands(self, shown=False):
-        """For each mesh every node that shows the mesh: where the node stands, and whether bones place it instead.
+        """For each mesh every node that shows the mesh: where the node stands, whether bones place it instead, and its
+        number.
 
         With shown, only the nodes in the scene that the file opens with."""
-        nodes, scenes, copies = self.json.get("nodes", []), self.json.get("scenes"), {}
-        below = {child for node in nodes for child in node.get("children", [])}
+        nodes, scenes, copies, inside = self.json.get("nodes", []), self.json.get("scenes"), {}, {}
         # A file without scenes does not say what to show, so everything counts.
         opened = set(scenes[self.json.get("scene", 0)].get("nodes", []) if shown and scenes else range(len(nodes)))
-        waiting = [(number, np.eye(4), False) for number in range(len(nodes)) if number not in below][::-1]
+        for number, above, place in self._downwards():
+            node, inside[number] = nodes[number], inside.get(above) or number in opened
+            if "mesh" in node and inside[number]:
+                copies.setdefault(node["mesh"], []).append((place, "skin" in node, number))
+        return copies
+
+    def _downwards(self):
+        """Every node, each after the one above it: its number, that of the one above or None, and where it stands."""
+        nodes = self.json.get("nodes", [])
+        below = {child for node in nodes for child in node.get("children", [])}
+        waiting = [(number, None, np.eye(4)) for number in range(len(nodes)) if number not in below][::-1]
         seen = set()
         while waiting:
-            number, place, inside = waiting.pop()
+            number, above, place = waiting.pop()
             if number in seen:
                 raise Unreadable("the parts of this model are fastened to each other in a circle")
             seen.add(number)
-            node = nodes[number]
-            place, inside = place @ _matrix(node), inside or number in opened
-            if "mesh" in node and inside:
-                copies.setdefault(node["mesh"], []).append((place, "skin" in node))
-            waiting += [(child, place, inside) for child in reversed(node.get("children", []))]
-        return copies
+            place = place @ _matrix(nodes[number])
+            yield number, above, place
+            waiting += [(child, number, place) for child in reversed(nodes[number].get("children", []))]
+
+    def groups(self):
+        """For each node the nearest one, itself or above it, that a movement turns, moves or scales, or None.
+
+        Parts that go with different nodes can come apart, so none may leave its shade on another. Only parts below one
+        node that moves are known to stay together: those that move alike, each by a node of its own, count as apart."""
+        groups, moves = dict.fromkeys(range(len(self.json.get("nodes", [])))), collections.defaultdict(list)
+        for movement in self.json.get("animations", []):
+            for channel in movement.get("channels", []):
+                target = channel.get("target", {})      # a file names a value in one of two ways
+                pointer = (target.get("extensions", {}).get("KHR_animation_pointer", {}).get("pointer")
+                           or f"/nodes/{_whole(target.get('node'))}/{target.get('path')}")
+                named = re.fullmatch(f"/nodes/([0-9]+)/({'|'.join(UNMOVED)})", pointer)
+                if named:
+                    moves[int(named[1])].append((named[2], movement["samplers"], channel.get("sampler")))
+        if not moves:
+            return groups
+        shown, corners, places = self.stands(shown=True), [], {None: np.eye(4)}
+        for part in self.parts:
+            for place, held, _ in shown.get(part.mesh, []):
+                if not held and abs(np.linalg.det(place[:3, :3])) > 0:      # pressed flat, it shows nothing
+                    stood = part.points @ place[:3, :3].T + place[:3, 3]
+                    corners += [stood.min(0), stood.max(0)]
+        size = np.ptp(corners, axis=0).max() if corners else 0
+        for number, above, place in self._downwards():
+            places[number] = place
+            moved = any(self._moves(number, *move, places[above], size) for move in moves[number])
+            groups[number] = number if moved else groups.get(above)
+        return groups
+
+    def _moves(self, number, path, samplers, sampler, above, size):
+        """Whether these values of a movement take the node away from where it is stored, as far as anybody can see.
+
+        above is the place of the node above, and size the longest side of what is shown."""
+        node = self.json["nodes"][number]
+        try:
+            rows, curve = self.values(samplers[sampler]["output"]), samplers[sampler].get("interpolation")
+        except (ValueError, LookupError, TypeError):
+            return True         # nothing else reads such a list, so it is no reason to refuse the model
+        stored = np.array([node.get(path, UNMOVED[path])], np.float64)
+        if "matrix" in node or rows.shape[1:] != stored.shape[1:] or not np.isfinite(rows).all():
+            return True
+        if curve == "CUBICSPLINE":      # for each key the slope before it, the value and the slope behind it
+            if rows[3::3].any() or rows[2:-1:3].any():      # no viewer uses the first of all and the last
+                return True         # between two equal values it swings out
+            rows = rows[1::3]
+        rows = np.concatenate((stored, rows))
+        if path == "translation":
+            return np.linalg.norm((rows - stored) @ above[:3, :3].T, axis=1).max() > STILL_MOVE * size
+        if path == "scale":
+            return abs(rows - stored).max() > STILL_SCALE * abs(stored).max()
+        rows /= np.maximum(np.linalg.norm(rows, axis=1, keepdims=True), 1e-300)
+        # q and -q are the same turn. An arccos would lose a tenth of a degree in the rounding of the file.
+        off = np.minimum(*(np.linalg.norm(rows - way * rows[0], axis=1) for way in (1, -1)))
+        return np.degrees(4 * np.arcsin(off.max() / 2)) > STILL_TURN
 
     def _parts(self):
         places, parts = self._places(), []
@@ -215,10 +285,48 @@ class Model:
         glass = material.get("extensions", {}).get(GLASS) or {}
         passes = _factor(glass, "transmissionFactor", 0)     # where nothing passes, its picture says nothing either
         strength = _factor(shade or {}, "strength", 1, whose=" of its occlusionTexture")
+        bumps = _named(material.get("normalTexture"))
+        light, power = _glow(material)
         return Matter(rough=_factor(holder, rough, 1), metal=0 if glossy else _factor(holder, "metallicFactor", 1),
                       strength=strength, shine=holder.get(shine), shade=shade, glossy=glossy,
                       cutoff=_factor(material, "alphaCutoff", 0.5) if material.get("alphaMode") == "MASK" else None,
-                      passes=passes, glass=glass.get("transmissionTexture") if passes else None)
+                      passes=passes, glass=glass.get("transmissionTexture") if passes else None,
+                      bumps=bumps, height=_factor(bumps or {}, "scale", 1, whose=" of its normalTexture"),
+                      glow=_named(material.get("emissiveTexture")), light=light, power=power)
+
+    def tangents(self, part):
+        """The stored direction of the bumps at each point of the part, or None when it has none that count.
+
+        A viewer ignores them on a part without normals, as the format asks."""
+        attributes = part.primitive["attributes"]
+        if "TANGENT" not in attributes or "NORMAL" not in attributes:
+            return None
+        rows = self.values(attributes["TANGENT"])[part.own]
+        return rows if rows.shape[1] == 4 else None
+
+    def changes(self, number):
+        """What the movements of the file change in the material of this number, such as normalTexture/scale."""
+        start, found = f"/materials/{number}/", set()
+        for movement in self.json.get("animations", []):
+            for channel in movement.get("channels", []):
+                extensions = channel.get("target", {}).get("extensions", {})
+                pointer = extensions.get("KHR_animation_pointer", {}).get("pointer")
+                if pointer and pointer.startswith(start):
+                    found.add(pointer[len(start):])
+        return found
+
+    def lamp(self, part):
+        """How the glow of a part is shared out between its map and its material: (light, factor, power).
+
+        light is what the picture is multiplied by in the map. factor and power are the colour and the strength that the
+        material has afterwards, each None if it stays as it is."""
+        matter, moved = self.matter(part), self.changes(part.primitive.get("material"))
+        # A movement goes on setting the material's own values, so they may not be in the map as well.
+        if any(name.startswith(("emissiveFactor", f"extensions/{LAMP}/")) for name in moved):
+            return (1, 1, 1), None, None
+        if not any(matter.light):
+            return (0, 0, 0), None, None
+        return matter.light, (1, 1, 1), matter.power
 
     def picture(self, number):
         """The file of a texture, how it goes on past its edges (across, down), and whether its pixels stay sharp."""
@@ -236,7 +344,7 @@ class Model:
         return self._material(primitive).get("alphaMode", "OPAQUE") != "OPAQUE"
 
     def _material(self, primitive):
-        return self.json["materials"][primitive["material"]] if "material" in primitive else {}
+        return {} if primitive.get("material") is None else self.json["materials"][primitive["material"]]
 
     def vet(self):
         """Refuse a file naming a list, material or picture it lacks, before a layout is made and the writer trusts it.
@@ -282,11 +390,15 @@ class Model:
                 for holder in _holders(extension, "source"):        # a source the extension holds of its own
                     self._names_image(holder["source"], images)
 
-    def vet_moving(self, baked=False):
+    def vet_moving(self, baked=False, bumps=False, glow=False, stays=({}, {})):
         """Refuse a broken texCoord that a new layout makes the writer read, before anything is drawn.
+
+        bumps and glow say whether write gets such a file, and stays is what it gets.
 
         It takes the steps of _dress on copies, so that nothing is refused here that the writer would take."""
         look, chosen = len(self.json.get("textures", [])), set()
+        new = self._new_pictures(look, look + 1 if baked else None, look + 2 if bumps else None,
+                                 look + 3 if glow else None, stays)
         for primitive in (part.primitive for part in self.parts):
             choices = ((primitive.get("extensions") or {}).get(VARIANTS) or {}).get("mappings") or []
             numbers = {primitive.get("material"), *(choice["material"] for choice in choices)} - {None}
@@ -294,7 +406,7 @@ class Model:
         for number, shown in chosen:
             material = copy.deepcopy(self.json["materials"][number])
             if shown:
-                _paint(material, look, look + 1 if baked else None)
+                _paint(material, *new[number])
             for info in _moving(material, look):
                 _layer(info)
 
@@ -382,28 +494,39 @@ class Model:
         if texture.get("sampler") is not None and not _is_index(texture["sampler"], samplers):
             raise Unreadable("this model points to a sampler that is not in it")
 
-    def write(self, path, places, picture, packed=None, kept=False):
+    def write(self, path, places, picture, packed=None, kept=False, bumps=None, glow=None, tangents=None,
+              stays=({}, {})):
         """Save as GLB. places holds the new texture coordinates of the corners of each part, picture is a PNG file.
 
         packed is a PNG file as well: occlusion in red, roughness in green, metallic in blue. With it, the layouts of
         the file keep their numbers, since a viewer may read a light map or data of its own from one by its number.
 
         kept goes with packed and says that places are those of the file's own first layout, so nothing has to move, and
-        what moves a layout still fits it."""
+        what moves a layout still fits it.
+
+        bumps and glow are PNG files too, for the materials that have any. stays holds the numbers of those that keep
+        their old bumps, and of those that keep their old glow, None for the parts that name no material.
+
+        tangents says for each part what becomes of its directions of the bumps: new rows (n, 3, 4) for the corners of
+        its triangles, None to keep those of the file, or False to leave them out."""
         model = self.json
         before = len(model.setdefault("bufferViews", []))
         model.setdefault("materials", []), model.setdefault("textures", []), model.setdefault("images", [])
         self.added = []
-        look = len(model["textures"])
         sampler = {"magFilter": 9729, "minFilter": 9987, "wrapS": 33071, "wrapT": 33071}
         model.setdefault("samplers", []).append(sampler)
-        for content in (picture,) if packed is None else (picture, packed):
-            model["images"].append({"mimeType": "image/png", "bufferView": self._add(content)})
-            model["textures"].append({"source": len(model["images"]) - 1, "sampler": len(model["samplers"]) - 1})
-        layers, again = self._dress(look, None if packed is None else look + 1, kept)
+        new = []        # the number of each picture, or None where there is none
+        for content in (picture, packed, bumps, glow):
+            new.append(None if content is None else len(model["textures"]))
+            if content is not None:
+                model["images"].append({"mimeType": "image/png", "bufferView": self._add(content)})
+                model["textures"].append({"source": len(model["images"]) - 1, "sampler": len(model["samplers"]) - 1})
+        look, pack, *others = new
+        layers, again = self._dress(look, pack, kept, *others, stays)
         old = set()
-        for part, spots in zip(self.parts, places):
-            old.update(self._rewrite(part, spots, layers, again.get(id(part.primitive), ()), kept, packed is not None))
+        for part, spots, turned in zip(self.parts, places, tangents or (None,) * len(self.parts), strict=True):
+            old.update(self._rewrite(part, spots, layers, again.get(id(part.primitive), ()), kept, packed is not None,
+                                     turned))
         # An unfamiliar extension may still refer to an original accessor by number.
         known = all(_known(name) for name in model.get("extensionsUsed", []))
         if known:
@@ -414,18 +537,30 @@ class Model:
             _drop_pictures(model)
         self._save(path, keep=0 if known else before)
 
-    def _dress(self, look, pack=None, kept=False):
-        """Put the new pictures into the materials: look has the colour, pack the packed values if there are any.
+    def _new_pictures(self, look, pack, bumps, glow, stays):
+        """What _paint is to put into each shown material, by its number, or None for the parts that name none.
+
+        This is asked for all of them before the first is painted, since painting overwrites what it reads."""
+        new = {}
+        for number, part in {part.primitive.get("material"): part for part in self.parts}.items():
+            bumpy = bumps is not None and number not in stays[0] and self.matter(part).bumps is not None
+            light = glow is not None and number not in stays[1]
+            new[number] = look, pack, bumps if bumpy else None, (glow, *self.lamp(part)) if light else None
+        return new
+
+    def _dress(self, look, pack=None, kept=False, bumps=None, glow=None, stays=({}, {})):
+        """Put the new pictures into the materials by their numbers: look has the colour, the others may be None.
 
         Returns the new number of each old layout that is kept, and more numbers for the old first one (see _settle)."""
         model = self.json
-        materials = model["materials"]
+        materials, new = model["materials"], self._new_pictures(look, pack, bumps, glow, stays)
         own = [part.primitive for part in self.parts]
         first, plain = {id(primitive) for primitive in own}, None
         for primitive in own:
-            if "material" not in primitive:
+            if primitive.get("material") is None:
                 if plain is None:
                     plain = len(materials)
+                    new[plain] = new[None]
                     materials.append({"pbrMetallicRoughness": {"metallicFactor": 0}})
                 primitive["material"] = plain
         shown = {primitive["material"] for primitive in own}
@@ -436,7 +571,7 @@ class Model:
                   if id(primitive) not in first and "material" in primitive}
         before = {number: copy.deepcopy(materials[number]) for number in shown | {choice["material"] for choice in choices}}
         for number in sorted(shown):
-            _paint(materials[number], look, pack)
+            _paint(materials[number], *new[number])
         moved = {number: _moving(materials[number], look) for number in shown}
         # A material that lines, points or another variant use as well needs a copy that still has its own colour.
         for primitive in (primitive for mesh in model["meshes"] for primitive in mesh["primitives"]):
@@ -497,15 +632,21 @@ class Model:
             copies[number, kind] = len(self.json["materials"]) - 1
         return copies[number, kind]
 
-    def _rewrite(self, part, spots, layers, again, kept=False, baked=False):
+    def _rewrite(self, part, spots, layers, again, kept=False, baked=False, tangents=None):
         """Give one primitive its new places. A point on a cut gets one copy for each side.
 
         layers holds the new number of each old layout that is kept, again more numbers for the old first one. In a bake
         (baked) a shape key's layouts follow the part's, and corner colours past the first stay; the unwrap leaves
-        both out."""
+        both out. tangents is what write has for this part."""
         primitive, corners, spots = part.primitive, part.own[part.corners.ravel()], spots.reshape(-1, 2).astype("<f4")
-        rows = np.empty(len(corners), [("point", "<i8"), ("spot", "<i8")])
-        rows["point"], rows["spot"] = corners, spots.view("<i8").ravel()
+        columns = {"point": corners, "spot": spots.view("<i8").ravel()}
+        fresh = tangents is not None and tangents is not False
+        if fresh:
+            tangents = np.ascontiguousarray(tangents, "<f4").reshape(-1, 4)
+            columns["tangent xy"], columns["tangent zw"] = tangents.view("<i8").T
+        rows = np.empty(len(corners), [(name, "<i8") for name in columns])
+        for name, column in columns.items():
+            rows[name] = column
         _, first, order = np.unique(rows, return_index=True, return_inverse=True)
         points = corners[first]
 
@@ -515,11 +656,13 @@ class Model:
                 return f"TEXCOORD_{layers[int(layer[1])]}" if int(layer[1]) in layers else None
             if name.startswith("COLOR_"):       # COLOR_0 is in the picture now; a bake keeps the rest, the unwrap none
                 return name if baked and name != "COLOR_0" else None
+            if name == "TANGENT" and tangents is not None:      # what moves the old ones would not fit new ones
+                return None
             return name
 
         def key(name):          # the same for a shape key, whose first layout rides the kept layout or the moved copies
             if not baked:
-                return None if name.startswith(("TEXCOORD_", "COLOR_")) else name
+                return None if name.startswith(("TEXCOORD_", "COLOR_")) else carry(name)
             return ("TEXCOORD_0" if kept else None) if name == "TEXCOORD_0" else carry(name)
 
         old = list(primitive["attributes"].values()) + ([primitive["indices"]] if "indices" in primitive else [])
@@ -533,6 +676,8 @@ class Model:
             attributes["COLOR_0"] = self._list(np.full((len(points), 4), 255, np.uint8),
                                                {"componentType": 5121, "type": "VEC4", "normalized": True})
         attributes["TEXCOORD_0"] = self._list(spots[first], {"componentType": 5126, "type": "VEC2"})
+        if fresh:
+            attributes["TANGENT"] = self._list(tangents[first], {"componentType": 5126, "type": "VEC4"})
         primitive["attributes"] = attributes
         for target in primitive.get("targets", []):
             old += target.values()
@@ -637,8 +782,11 @@ def _slots(material):
     yield material.setdefault("pbrMetallicRoughness", {}), "baseColorTexture", "baseColorFactor"
 
 
-def _paint(material, look, pack=None):
-    """Put the new pictures into a material by their numbers: look has the colour, pack the packed values if any."""
+def _paint(material, look, pack=None, bumps=None, glow=None):
+    """Put the new pictures into a material by their numbers: look has the colour, pack the packed values if any.
+
+    bumps is None for a material that has none or keeps its own. So is glow, which else is the number of the picture and
+    what Model.lamp says."""
     for holder, picture, factor in _slots(material):
         holder[picture] = {"index": look}
         holder[factor] = [1, 1, 1, 1]
@@ -646,10 +794,41 @@ def _paint(material, look, pack=None):
         material["pbrMetallicRoughness"].update(
             metallicRoughnessTexture={"index": pack}, metallicFactor=1, roughnessFactor=1)
         material["occlusionTexture"] = {"index": pack, "strength": 1}
+    if bumps is not None:
+        material["normalTexture"] = {"index": bumps}        # their scale is in the picture
+    if glow is not None:
+        number, light, factor, power = glow
+        if any(light):
+            material["emissiveTexture"] = {"index": number}
+        else:       # nobody sees this picture, and it would keep an old layout in the file
+            material.pop("emissiveTexture", None)
+        if factor is not None:
+            material["emissiveFactor"] = list(factor)
+        if power is not None:
+            material["extensions"][LAMP]["emissiveStrength"] = power
 
 
 def _slot(material):
     return next(_slots(dict(material)))
+
+
+def _named(info):
+    """info if it names a picture. A null in place of the number names none."""
+    return info if info and info.get("index") is not None else None
+
+
+def _glow(material):
+    """What the picture of the glow is multiplied by, and the strength that stays in the material or None."""
+    light = [max(part, 0) for part in _factor(material, "emissiveFactor", [0, 0, 0], 3)]
+    lamp = material.get("extensions", {}).get(LAMP)
+    if lamp is None:
+        return tuple(min(part, 1) for part in light), None
+    # A weak colour would use few of the 256 steps of a picture, and a strong lamp shows them. So the colour is made as
+    # bright as it can be, and the strength is lowered to match.
+    power, most = max(_factor(lamp, "emissiveStrength", 1), 0), max(light)
+    if most:
+        light, power = [part / most for part in light], power * most
+    return tuple(light), float(min(power, MOST_POWER))
 
 
 def _factor(holder, name, silent, count=1, whose=""):

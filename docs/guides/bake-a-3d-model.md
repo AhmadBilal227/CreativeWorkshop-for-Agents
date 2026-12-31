@@ -71,9 +71,10 @@ a GLB.
   shapes `clean` differed from `finest` by less than 1 of 255 on average and by 25 at most. `finest` takes about four
   times as long for the occlusion. At 4096 pixels `clean` can take minutes, so try your settings with `draft` first.
   That size also needs about 4 GB of memory. Nothing is smoothed afterwards, so that a thin crease stays thin.
-- `--reach` says how far a surface looks for others that shade it, as a share of the model's longest side. The default,
-  0.1, gives broad shade. For a single object, start with 0.03: on a toy car that stands on a cloth, the default made
-  the folds of the cloth darker than the artist had them, and 0.03 made the cloth as light on average.
+- `--reach` says how far a surface looks for others that shade it, as a share of the model's longest side. The shade
+  fades out over this distance: a wide roof leaves 19% of the light at a tenth of the reach, 44% at a quarter, 75% at
+  half, and all of it from the reach on. The default, 0.1, gives broad, soft shade. A smaller one keeps it closer to the
+  creases.
 - With many small things in one scene, the longest side is that of the whole scene. On a table of 4 m, even the smallest
   `--reach`, 0.01, is 4 cm. If that is too far for the things on it, bake each in a file of its own.
 - A mesh on bones is baked alone, in its stored pose. Other parts do not shade it, it shades no other part, and
@@ -131,7 +132,7 @@ further away than the reach. Under a thin plate or a table leg they are dark.
 - A part that the file hides (`KHR_node_visibility`) still shades the others. Take it out before the bake.
 - A copy that is pressed flat or to a point (a scale of 0) casts no shade on other parts. A part whose only copy is
   pressed flat gets no shade from other parts either.
-- Up to 64 clear layers above a surface leave it open. With more it gets dark.
+- The bake looks through up to 64 clear layers. What lies behind more of them casts no shade.
 - Movements of the first set of corner colours are left out. With a new layout, a movement of the old first layout
   stays only if a picture still uses that layout.
 - With the old specular-glossiness extension, a viewer that reads it keeps the shine from there and gets the baked
