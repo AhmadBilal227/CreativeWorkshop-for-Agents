@@ -40,6 +40,25 @@ The input can be GLB, STL or PLY, an OBJ that names no colour file (`.mtl`), or 
 OBJ that names one, or a glTF that needs other files next to it, has to be exported as GLB first. The result is always
 a GLB.
 
+## All settings
+
+Nothing has to be set. These eight are there if you want something else:
+
+| Setting | Values | Default | What it does |
+| --- | --- | --- | --- |
+| `--size` | 128 to 8192 | 2048 | Width and height of each map in pixels: more detail, more time |
+| `--quality` | `draft`, `fast`, `clean`, `finest` | `clean` | How free of grain the soft shade is |
+| `--occlusion` | `bake`, `keep`, `none` | `bake` | Makes a fresh shade, keeps the model's own, or none |
+| `--reach` | 0.01 to 1 | 0.1 | How far away things still shade each other, as a share of the longest side |
+| `--near` | 0 to 0.01 | 0.0001 | Things closer than this share do not shade each other, such as stickers |
+| `--layout` | `auto`, `keep`, `new` | `auto` | Keeps the model's own layout where it works, or makes a new one |
+| `--gap` | 1 to 64 | 16 | Pixels between two pieces of a new layout |
+| `--materials` | `merge`, `keep` | `merge` | Joins materials that are the same after the bake, or keeps each one |
+
+![What quality, size, occlusion, reach and near change](bake-a-3d-model/settings-look.webp)
+
+![What layout, materials and gap change](bake-a-3d-model/settings-files.webp)
+
 ## What stays the same
 
 - Meshes, bones, movements, cameras and notes stay, and so do extensions that the bake does not know. "Limits" and
@@ -61,13 +80,21 @@ The size saves the most time, so choose it first:
   default, and the scene below took 15 seconds, not 38.
 - `--size 2048`, the default, is for a finished model that is seen on a monitor.
 - `--size 4096` is for a model that is seen from very near. It needs about 2 GB of memory for a small model. Many
-  triangles take more: a chess set with 574,000 needed 3.8 GB at 2048.
-- `--size 8192` is for a large model that is seen from very near on a strong computer. It needs 2.5 to 3.5 GB of memory,
+  triangles take more: a chess set with 574,000 needed 3.9 GB, and 3.6 GB at 2048.
+- `--size 8192` is for a large model that is seen from very near on a strong computer. It needs 2.5 to 4 GB of memory,
   and the finished model about 1.4 GB of graphics memory, more with old pictures that stay. Phones and many browsers may
   not have that.
 
-Twice the size takes two to three times as long, and from 2048 on about four times. At 8192 the scene below takes about ten
-minutes with `clean`.
+Twice the size takes two to three times as long, and from 2048 on about four times. At 8192 the scene below takes
+about ten minutes with `clean`.
+
+**Bake a large scene, such as a street, in a few parts.** A new layout gives every surface the same pixels for each
+metre, so far houses take the room of what stands in front. Divide the scene by how near the viewer comes to things, and
+bake each part by itself. On a street corner in one set of 8192 pixels, the menu in front of the restaurant could not be
+read any more. In three parts it could: the corner itself, the houses beside it and the far square. Parts do not shade
+each other, so a table leaves no soft shade on a ground that is another part: keep together what stands together. And
+set `--reach`: it is a share of the longest side of each part, and the default of a tenth is 5 metres on a street of 50.
+For a shade that reaches 1.5 metres, take 0.03 there, and 0.015 for a part of 100 metres.
 
 | `--quality` | For | What you see | Seconds at 1024 | At 2048 | At 4096 |
 | --- | --- | --- | --- | --- | --- |
@@ -154,7 +181,8 @@ changes stays alone.
 - **A part gets more than 2 times fewer pixels than its own pictures have for it.** A large old picture, or one that
   repeats, loses its fine detail in the maps. All pictures that go into the maps count, the bumps too, and the one that
   loses most is told. Choose the size that the warning names, if it names one. It is an estimate: a wide `--gap` leaves
-  less room for the pieces, and a larger size may be needed.
+  less room for the pieces, and a larger size may be needed. Where a small picture repeats many times, as on paving, the
+  number can be more than 1000 and still nothing is missed from where you look: compare the two models there.
 - **Pieces are too small for a pixel**, with their share of the surface. They may show the colour around them. Choose a
   larger `--size`, up to 8192.
 - **The pictures of this model take much graphics memory**, with the amount. This comes only above 4096. Old pictures
