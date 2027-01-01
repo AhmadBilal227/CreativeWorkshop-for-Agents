@@ -39,10 +39,16 @@ AROUND = np.array([(1, 0.8811), (-0.8811, 1), (-1, -0.8811), (0.8811, -1)])
 BESIDE, NEAR = 0.2573, 0.0313
 MOST_LAYERS = 16    # times that a kept layout may cover the picture
 # Surfaces that share a place get the average of their shades. auto lets no more than this share of the surface get a
-# shade that is off by more than so many steps of 255, and nobody asks where less than this share of the map is shared.
+# shade that is off by more than so many steps of 255, and nobody asks where less than this share of it shares a place.
 MOST_BORROWED, OFF = 0.02, 25
+# One look for all takes no longer than a model that shares nothing. But it shows the surface that is drawn last, and
+# that can be any of them. So it is enough only where the lightest and the darkest on a place are no more than so many
+# steps apart, but for this share of the surface. The average does not tell: it lies near the many, and a single odd one
+# goes unseen. The grain of the question stays below these steps.
+MOST_FAINT, FAINT = 0.005, 24
 MOST_DEEP = 32      # layers of such surfaces that are drawn one by one for the shade
 MOST_HELD = 2 ** 25     # numbers in each of the two lists of mixed_pixels, 134 MB: 2 for each pixel of a map of 4096
+MOST_RING = 2 ** 18     # pixels of a margin that are looked at together: with its neighbours each takes up to 1 KB
 SAME = 1e-5         # of the model's size: rounding may put surfaces of the very same place this far apart
 MOST_PICTURE = 8192 * 8192      # pixels of a picture in the model: memory follows their number, not the longer side
 # The kinds of picture that are opened, besides PNG, which _measure reads itself. Pillow tells the size of these without
@@ -136,8 +142,9 @@ def own_layout(model, shape, size, keep=False, side=4, stays=({}, {})):
     # _cover also pays for each row or column of pixels along the shorter side of a triangle, so long thin surfaces that
     # lie at a slant are dear: 100,000 such strips take 41 seconds at 4096 pixels, and half a second when they stand
     # upright. No layout is turned down for that, since a new one can have the same: it is the shape of the model.
-    # All these are for one count. A bake makes 10 to 19, and 16 more where crossed looks for borders. Those of meets
-    # and crossed mostly go through few of the triangles.
+    # All these are for one count. A bake makes 6 to 12, and up to 22 where surfaces share a place, besides the small
+    # ones at 256 pixels. 16 more come where crossed looks for borders. Those of meets and crossed mostly go through few
+    # of the triangles.
     if unwrap._areas(flat).sum() > MOST_LAYERS:
         return None, f"the surfaces of the layout add up to more than {MOST_LAYERS} times the picture"
     if not keep:
@@ -218,8 +225,9 @@ def mixed_pixels(model, drawn, flat, size, stays=({}, {}), shared=None):
         return 0
     looks = np.repeat(_drawn_looks(model, stays), [len(part.corners) for part in model.parts])[drawn]
     seen = np.dstack((np.repeat(looks[:, None], 3, 1), _seen(model, stays)[drawn]))
-    # the look, the tint, the places and how the bumps lie, here about 6 degrees: more than 1 apart is different
-    seen /= [0.5] + [1 / 512] * 4 + [1e-4] * 12 + [0.1] * 4
+    # The look, the tint, the places and how the bumps lie, here about 6 degrees: more than 1 apart is different. Places
+    # may differ by what rounding does to them, a sixth of a pixel in the largest picture.
+    seen /= [0.5] + [1 / 512] * 4 + [2e-5] * 12 + [0.1] * 4
     seen = seen.clip(-1e30, 1e30)       # a place beyond all reason would not fit into the numbers of low and high
     # Of these 21 numbers mostly two are left: what is the same everywhere or equal to another says nothing new.
     rows = []
@@ -276,13 +284,12 @@ def _drawn_looks(model, stays=({}, {})):
         material, matter = model._material(part.primitive), model.matter(part)
         holder, picture, factor = glb._slot(material)
         colour, shade = holder.get(factor, [1, 1, 1, 1]), _way(model, part, matter.shade)
-        glass = material.get("extensions", {}).get("KHR_materials_transmission") or {}
-        passes, bumps = glass.get("transmissionFactor") or 0, _bumps(model, part, stays)
+        bumps = _bumps(model, part, stays)
         look = [colour[:3], _way(model, part, holder.get(picture)),
                 model.see_through(part.primitive) and [colour[3:], matter.cutoff],      # opacity counts nowhere else
                 matter.glossy, matter.rough, matter.metal, _way(model, part, matter.shine),
                 shade and [shade, matter.strength],
-                passes and [passes, _way(model, part, glass.get("transmissionTexture"))],
+                matter.passes and [matter.passes, _way(model, part, matter.glass)],
                 light, _way(model, part, glow),
                 bumps and [_way(model, part, bumps), matter.height]]
         same = json.dumps(json.loads(json.dumps(look), parse_int=float))        # 1 is 1.0
@@ -1214,9 +1221,9 @@ def picture_looks(side):
 
 
 def stacked(flat, size):
-    """Whether so many of the pixels that are used are shared that the shade there matters."""
+    """Whether so much of the surface shares its place that the shade there matters."""
     times = around(flat, size, BESIDE)
-    return bool((times > 1).sum() >= MOST_BORROWED * (times > 0).sum())
+    return bool(times[times > 1].sum() >= MOST_BORROWED * times.sum())
 
 
 def sheets(shape, flat):
@@ -1236,7 +1243,11 @@ def layers(piece, flat, size):
     shares. Returns for each triangle the number of its group, or -1 if it need not be drawn, and for each group
     (k, of): it shoots the k-th of so many equal parts of the rays. Surfaces of one group share no pixel, except for
     those that are left after MOST_DEEP layers."""
-    count, shared = piece.max() + 1, _shared(flat, size)[::-1].ravel()      # rows from the bottom, as _cover has them
+    # In a mixed order, the same each time. Of hundreds on one place, those that are drawn then stand for all, and not
+    # for the first ones in the file. And in a row where each lies a little over the next, none waits for all before it.
+    count = piece.max() + 1
+    piece = np.random.RandomState(1).permutation(count)[piece]
+    shared = _shared(flat, size)[::-1].ravel()          # rows from the bottom, as _cover has them
     deep, found = np.zeros(size * size, np.int32), []
     lowest, highest = np.full(size * size, count, np.int32), np.full(size * size, -1, np.int32)
     for number, x, y in _cover(flat * size + BESIDE * AROUND[0] - 0.5):
@@ -1248,7 +1259,7 @@ def layers(piece, flat, size):
         found.append((own, pixel))
     alone = np.zeros(count, bool)           # whether a piece has a pixel that no other one uses
     alone[lowest[lowest == highest]] = True
-    # How many lie on each other where the piece has the fewest beside it. One that is too small for any pixel lies alone.
+    # How many lie on each other where the piece has the fewest beside it. What is too small for any pixel lies alone.
     least = np.full(count, len(flat) + 1, np.int32)
     for own, pixel in found:
         np.minimum.at(least, own, deep[pixel])
@@ -1293,19 +1304,50 @@ def shade_looks(rays, parts=((0, 1),)):
     return looks
 
 
-def borrowed(thing, group, count):
-    """The share of the surface whose shade would be off by more than OFF if all that share a place got the average.
+def borrowed(thing, group, count, plain):
+    """How much of the surface the average shade of its place would be wrong for, and how much any one of them would be.
 
-    group says for each triangle of thing in which of so many groups layers has put it."""
+    As shares: the first is off by more than OFF, and the second lies where the lightest and the darkest of a place are
+    more than FAINT apart. group says for each triangle of thing in which of so many groups layers has put it. plain is
+    what dress returned."""
+    def drawn(way, looks, *kind):
+        found = [draw(thing, way, 256, [look._replace(layer=number) for look in looks], *kind, group=group)
+                 for number in range(count)]
+        rows, there = (np.stack(both) for both in zip(*found))
+        return rows[:, :, :, 0].astype(np.float32), there
     # A small map tells enough. With 16 rays two dark halves that are alike seem to differ.
-    looks, shades = shade_looks(32), []
-    for number in range(count):
-        rows, there = draw(thing, "shade", 256, [look._replace(layer=number) for look in looks], "DIFFUSE", group=group)
-        shades.append(np.where(there, rows[:, :, 0], np.float32(MARK)))
-    shades = np.stack(shades)
-    there = shades != MARK
-    average = (shades * there).sum(0) / np.maximum(there.sum(0), 1)
-    return float((abs(shades - average)[there] > OFF).mean())
+    shades, there = drawn("shade", shade_looks(32), "DIFFUSE")
+    average = shades.sum(0) / np.maximum(there.sum(0), 1)           # what is not there is 0
+    if "values" not in plain:       # where the model brings a shade of its own, the map holds the darker of the two
+        own, _ = drawn("values", picture_looks(2))          # with the moves of the shade, so in the same pixels
+        shades, average = np.minimum(shades, own), np.minimum(average, own)
+    far = abs(shades - average)[there]
+    apart = shades.max(0) - np.where(there, shades, 255).min(0)
+    apart = np.broadcast_to(apart, there.shape)[there]          # for each surface on the place, as above
+    return [float((far > OFF).mean()), float((apart > FAINT).mean())]
+
+
+def unasked(piece, group, flat, size):
+    """Whether borrowed, asked at this size, says nothing of surfaces that one look for all may show.
+
+    That is so if layers has left out a piece, since it can be the one that is drawn last. Pieces that are too small for
+    a pixel are not told apart either, nor are those that hide each other. They count from a share of MOST_FAINT of the
+    surface on."""
+    if (group < 0).any():
+        return True
+    # layers parts two surfaces only where they share a pixel. Thin strips on one place can lie on its point and share
+    # none. Then they come into one group, where only the last is seen. So a piece counts as asked only where no other
+    # one of its group lies on the same pixel.
+    count = (group.max() + 1) * size * size
+    lowest, highest = np.full(count, len(flat), np.int32), np.full(count, -1, np.int32)
+    for number, x, y in _cover(flat * size + BESIDE * AROUND[0] - 0.5):
+        pixel, own = (group[number] * size + y) * size + x, piece[number].astype(np.int32)
+        np.minimum.at(lowest, pixel, own)
+        np.maximum.at(highest, pixel, own)
+    seen = np.zeros(piece.max() + 1, bool)
+    seen[lowest[lowest == highest]] = True
+    areas = unwrap._areas(flat)
+    return bool(areas[~seen[piece]].sum() > MOST_FAINT * areas.sum())
 
 
 def _pass(thing, way, picture, look, kind, seed=0):
@@ -1375,7 +1417,8 @@ def draw(thing, way, size, looks, kind="EMIT", how="plain", weight=None, stop=No
         own = np.s_[top:top + tile, left:left + tile]
         high, wide = there[own].shape
         total, times = np.zeros((tile, tile, 4), np.float32), np.zeros((tile, tile, 1), np.uint8)
-        enough = stop is not None           # so far each pass had the move of the first one, and a yes
+        # Whether so far each pass had the move of the first one, and a yes. In a tile of one, no pixel has a neighbour.
+        enough = stop is not None and min(high, wide) > 1
         for look in looks:
             if enough and look.move != looks[0].move:
                 total[:, :, :3] = total[:, :, 3:]
@@ -1425,21 +1468,26 @@ def grow(rows, there, rings, how="plain"):
     there = np.pad(there, 1)
     near = there[:-2] | there[1:-1] | there[2:]
     near = near[:, :-2] | near[:, 1:-1] | near[:, 2:]
-    y, x = np.nonzero(near & ~there[1:-1, 1:-1])
-    ring, held = (y + 1) * wide + x + 1, there.ravel()
+    ring, held = np.flatnonzero(np.pad(near & ~there[1:-1, 1:-1], 1)), there.ravel()
     steps = np.array([down * wide + right for down in (-1, 0, 1) for right in (-1, 0, 1) if down or right])
     for _ in range(rings):          # only the pixels of the ring are looked at: a map can have 16 million
         if not len(ring):
             break
-        beside = ring[:, None] + steps
-        known = held[beside]
-        y, x = np.divmod(beside, wide)
-        values = _numbers(rows[(y - 1).clip(0, size - 1), (x - 1).clip(0, size - 1)], how) * known[:, :, None]
-        rows[ring // wide - 1, ring % wide - 1] = _bytes(values.sum(1) / known.sum(1)[:, None], how)
-        held[ring] = True
-        y, x = np.divmod(np.unique(beside[~held[beside]]), wide)
-        inside = (y > 0) & (y <= size) & (x > 0) & (x <= size)
-        ring = (y * wide + x)[inside]
+        # With narrow strips and gaps the first ring can be half of the map. So it is looked at in portions.
+        portions, later = np.array_split(ring, len(ring) // MOST_RING + 1), []
+        for own in portions:
+            beside = own[:, None] + steps
+            known = held[beside]
+            y, x = np.divmod(beside, wide)
+            values = _numbers(rows[(y - 1).clip(0, size - 1), (x - 1).clip(0, size - 1)], how) * known[:, :, None]
+            rows[own // wide - 1, own % wide - 1] = _bytes(values.sum(1) / known.sum(1)[:, None], how)
+        held[ring] = True           # not before: no pixel takes over from another one of its own ring
+        for own in portions:
+            beside = own[:, None] + steps
+            beside = np.unique(beside[~held[beside]])
+            y, x = np.divmod(beside, wide)
+            later.append(beside[(y > 0) & (y <= size) & (x > 0) & (x <= size)])
+        ring = np.unique(np.concatenate(later))
     return there[1:-1, 1:-1]
 
 
@@ -1492,12 +1540,12 @@ def _fill_from(small, rows, there, how):
         np.copyto(rows[strip], part.repeat(2, 0).repeat(2, 1)[:high, :wide], where=~there[strip][:, :, None])
 
 
-def maps(thing, size, margin, clear, plain, looks, rays, occlusion, borders=None, group=None, parts=((0, 1),)):
+def maps(thing, size, margin, clear, plain, looks, rays, borders=None, group=None, parts=((0, 1),)):
     """The finished maps one after the other: a name and 8 bits a value.
 
     clear and plain are what dress returns, looks the passes of each way out but the shade, and rays the number of rays
-    of the shade, 0 without a fresh one. occlusion is the setting. borders are the pixels, if any, that take the average
-    of looks["borders"] instead. group and parts are what layers returned, where each layer gets a shade of its own."""
+    of the shade, 0 without a fresh one. borders are the pixels, if any, that take the average of looks["borders"]
+    instead. group and parts are what layers returned, where each layer gets a shade of its own."""
     def drawn(way, how="plain", weight=None):
         if way in plain:
             return np.full((size, size, 3), _bytes(plain[way], how)), np.ones((size, size), bool)
@@ -1524,8 +1572,7 @@ def maps(thing, size, margin, clear, plain, looks, rays, occlusion, borders=None
         return np.dstack((rows, opacity)) if clear else rows
     yield "base_color", colour()
     values = whole("values")
-    yield "occlusion", _occlusion(thing, size, margin, None if occlusion == "none" else values[:, :, 0], rays,
-                                  group, parts)
+    yield "occlusion", _occlusion(thing, size, margin, values[:, :, 0], rays, group, parts)
     yield "roughness", values[:, :, 1]
     yield "metallic", values[:, :, 2]
     del values              # a map that is done takes memory that Blender needs for the next one
@@ -1534,9 +1581,7 @@ def maps(thing, size, margin, clear, plain, looks, rays, occlusion, borders=None
 
 
 def _occlusion(thing, size, margin, own, rays, group, parts):
-    """The finished occlusion: the darker of own, a map or None, and of a fresh shade if there are rays for one."""
-    if own is None:
-        own = np.full((size, size), 255, np.uint8)
+    """The finished occlusion: the darker of own, the map of what the model brings, and a fresh shade if it has rays."""
     if not rays:
         return own
     looks = shade_looks(rays, parts)

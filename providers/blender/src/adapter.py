@@ -188,7 +188,8 @@ def bake_model(path, settings, out_dir):
             if not bake._is_drawn(model, shape).any():
                 raise _no_surfaces()
             unshaded = _unshaded(model, settings["occlusion"])
-            model.occlusion = settings["occlusion"] != "none"       # from here on, what is left out decides nothing
+            # from here on, what is left out decides nothing
+            model.occlusion, model.shaded = settings["occlusion"] != "none", settings["occlusion"] == "bake"
             pictures = bake.check_pictures(model)
             stays = bake.stays(model, pictures)
             bpy.ops.wm.read_factory_settings(use_empty=True)        # not before: a refusal above needs no scene
@@ -196,26 +197,32 @@ def bake_model(path, settings, out_dir):
             drawn, spots = bake.without_lines(model, shape, flat)
             thing, order, meshes, turns = bake.stage(model, drawn, spots)
             clear, plain = bake.dress(meshes, order, model, drawn, work, settings["near"], settings["reach"], stays)
-        group, parts, borrowed = None, ((0, 1),), None
+            # the ZIP always has six maps, but the model only those that show something on it
+            bumpy, glows = _has_bumps_and_glow(model, plain, stays, settings["materials"] == "merge")
+
+            def vet():
+                model.vet_moving(baked=True, bumps=bumpy, glow=glows, stays=stays)
+            if props["layout"] == "new":        # with a kept one the writer reads no other picture
+                vet()
+        group, parts, borrowed, averaged = None, ((0, 1),), None, None
         if (props["layout"] == "kept" and settings["occlusion"] == "bake" and props["shared_pixels"]
                 and bake.stacked(spots, size)):
             real, sheets = drawn[shape.whole], bake.sheets(shape, flat)
             asked, several = bake.layers(sheets, flat, 256)
-            borrowed = round(bake.borrowed(thing, asked[real], len(several)), 3)
-            laid = _for_the_shade(model, shape, settings, borrowed)
+            borrowed, faint = bake.borrowed(thing, asked[real], len(several), plain)
+            borrowed = round(borrowed, 3)
+            laid, averaged = _for_the_shade(model, shape, settings, borrowed, vet)
             if laid:
                 flat, places, gap, props = laid
                 spots = flat[real]
                 bake.lay(thing, spots, order)
             else:
-                # not above one tile: 16 full layers of 2048 pixels already take 9 seconds to sort
-                group, parts = bake.layers(sheets, flat, min(size, bake.TILE))
-                group, props["borrowed_shade"] = group[real], borrowed
+                props["borrowed_shade"] = borrowed
+                if faint > bake.MOST_FAINT or bake.unasked(sheets, asked, flat, 256):
+                    # not above one tile: 16 full layers of 2048 pixels already take 9 seconds to sort
+                    group, parts = bake.layers(sheets, flat, min(size, bake.TILE))
+                    group = group[real]
         with _damaged():
-            # the ZIP always has six maps, but the model only those that show something on it
-            bumpy, glows = _has_bumps_and_glow(model, plain, stays, settings["materials"] == "merge")
-            if props["layout"] == "new":        # with a kept one the writer reads no other picture
-                model.vet_moving(baked=True, bumps=bumpy, glow=glows, stays=stays)
             tangents = bake.relief(thing, order, model, drawn, places, turns, props["layout"] == "kept", stays,
                                    every=bumpy and settings["materials"] == "merge")
         most = bake.PASSES[settings["quality"]]
@@ -232,8 +239,7 @@ def bake_model(path, settings, out_dir):
             borders = bake.crossed(model, drawn, spots, size, looks["borders"], stays)
         rays = bake.rays(settings["quality"], size) if settings["occlusion"] == "bake" else 0
         files, three = {}, []
-        for name, rows in bake.maps(thing, size, max(1, gap // 2), clear, plain, looks, rays, settings["occlusion"],
-                                    borders, group, parts):
+        for name, rows in bake.maps(thing, size, max(1, gap // 2), clear, plain, looks, rays, borders, group, parts):
             files[name] = _as_png(rows)         # at once, since the numbers of all maps together take much memory
             if name in ("occlusion", "roughness", "metallic"):
                 three.append(rows)
@@ -243,8 +249,7 @@ def bake_model(path, settings, out_dir):
                 three.clear()
         tiny, share = bake.tiny(model, shape, drawn, flat, size)
         notes = [_replaced(model, settings, props, borrowed), _mixed(model, drawn, spots, settings, stays),
-                 _averaged(settings, props),
-                 _blurred(bake.detail(model, drawn, spots, pictures), size), _too_small(tiny, share, size),
+                 averaged, _blurred(bake.detail(model, drawn, spots, pictures), size), _too_small(tiny, share, size),
                  unshaded, *_exceptions(model, settings, props, stays)]
         notes = [note for note in notes if note]        # the other values of the reply are not printed
         staged = {name: os.path.join(work, name) for name in ("model.glb", "maps.zip")}
@@ -316,15 +321,25 @@ def _new_layout(model, shape, settings, reason):
     return flat, places, gap, {"pieces": pieces, "layout": "new", "shared_pixels": shared, "reason": reason, "gap": gap}
 
 
-def _for_the_shade(model, shape, settings, share):
-    """A new layout where auto makes one because too much of the surface would get a wrong shade, else None."""
+def _for_the_shade(model, shape, settings, share, vet):
+    """A new layout where auto makes one because too much of the surface would get a wrong shade, else None.
+
+    Also what to say when the old one is kept all the same, or None. vet refuses a file that the writer could not give a
+    new layout."""
     import bake
-    if settings["layout"] != "auto" or share <= bake.MOST_BORROWED:
-        return None
+    if share <= bake.MOST_BORROWED:
+        return None, None
+    note = (f"{share:.1%} of the surface shares its place with surfaces that are shaded otherwise, so it shows an"
+            " average; ")
+    if settings["layout"] == "keep":
+        return None, note + "choose the layout auto or new"
     try:
-        return _new_layout(model, shape, settings, f"{share:.1%} of the surface would get the shade of other places")
-    except Stop:        # no room for so many pieces, and the model's own layout serves for all but the shade
-        return None
+        with _damaged():
+            vet()
+        return _new_layout(model, shape, settings,
+                           f"{share:.1%} of the surface would get the shade of other places"), None
+    except Stop as stop:        # the model's own layout serves for all but the shade
+        return None, note + f"no new layout could be made, since {stop}; {stop.fix}"
 
 
 def _replaced(model, settings, props, share):
@@ -335,16 +350,6 @@ def _replaced(model, settings, props, share):
         return None
     return (f"the model's own layout was replaced: {props['reason']}"
             + ("" if share is None else "; the layout keep or the occlusion keep keeps more detail"))
-
-
-def _averaged(settings, props):
-    """What to say when a kept layout gives much of the surface a shade that is not its own, or None."""
-    import bake
-    share = props.get("borrowed_shade", 0)
-    if share <= bake.MOST_BORROWED:
-        return None
-    return (f"{share:.1%} of the surface shares its place with surfaces that are shaded otherwise, so it shows an"
-            " average; choose " + ("the layout auto or new" if settings["layout"] == "keep" else "a larger size"))
 
 
 def _mixed(model, drawn, spots, settings, stays=({}, {})):
@@ -377,21 +382,43 @@ def _blurred(parts, size):
 def _heavy(path, size):
     """What to say when the pictures in the finished model may be too much for the graphics memory of a viewer, or None.
 
-    All of them count, also old ones that stay. A viewer unpacks each to 4 bytes a pixel, and its smaller copies take a
-    third more."""
-    import bake
-    import glb
+    All that a viewer loads count, also old ones that stay. It unpacks each to 4 bytes a pixel, and its smaller copies
+    take a third more."""
     if size <= COMMON_MAPS:
         return None
-    model, pixels = glb.Model(path), 0
-    for image in model.json["images"]:
-        try:
-            content = model._inside(image["uri"]) if "uri" in image else model._view(image["bufferView"])
-            pixels += math.prod(bake._measure(io.BytesIO(content), ""))
-        except bake.DAMAGE:         # one that cannot be opened here is not counted, and a note refuses nothing
-            continue
-    return (f"the pictures of this model take about {pixels * 4 * 4 / 3 / 1e9:.1f} GB of graphics memory in a viewer;"
-            f" phones and many browsers do not have that, so choose the size {COMMON_MAPS} for them")
+    try:
+        pixels, sure = _pixels(path)
+    except Exception:       # the files are finished, and whatever goes wrong with a note may not take them away
+        return None
+    return (f"the pictures of this model take {'about' if sure else 'at least'} {pixels * 4 * 4 / 3 / 1e9:.1f} GB of"
+            " graphics memory in a viewer; phones and many browsers may not have that, so choose the size"
+            f" {COMMON_MAPS} for them")
+
+
+def _pixels(path):
+    """How many pixels the pictures in a finished GLB have that a viewer loads, and whether each could be counted.
+
+    Of the pictures one at a time is read, since all together can have 600 MB where they hold the grain of photos."""
+    import bake
+    import glb
+    model, pixels, sure = _glb_json(path), 0, True
+    taken = {glb._source(texture) for texture in model["textures"]}         # None for a kind that is not opened here
+    others = {holder["source"] for holder in glb._holders(model["textures"], "source")} - taken
+    with open(path, "rb") as f:
+        f.seek(12)
+        start = 28 + struct.unpack("<I", f.read(4))[0]          # the data lies behind the text and the heads of both
+        for image in (image for number, image in enumerate(model["images"]) if number not in others):
+            try:
+                if "uri" in image:
+                    content = glb.Model._inside(image["uri"])
+                else:
+                    view = model["bufferViews"][image["bufferView"]]
+                    f.seek(start + view["byteOffset"])
+                    content = f.read(view["byteLength"])
+                pixels += math.prod(bake._measure(io.BytesIO(content), ""))
+            except Exception:       # one that is too large to open or of an unknown kind takes its memory all the same
+                sure = False
+    return pixels, sure and None not in taken
 
 
 def _too_small(tiny, share, size):

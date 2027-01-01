@@ -89,9 +89,11 @@ class Model:
             if "uri" in image:
                 self._inside(image["uri"])
         self.occlusion = True       # with False, matter says nothing of the pictures that the file has of it
+        self.shaded = True          # with False, matter says nothing of glass, which only a fresh shade looks through
         self.parts = self._parts()
 
-    def _inside(self, uri):
+    @staticmethod
+    def _inside(uri):
         found = re.match(r"data:[^,]*?(;base64)?,", uri)
         if not found:
             raise Unreadable(f"the model needs {uri[:80]}, a file next to it", "model.missing-files", "export it as glb, which holds everything inside")
@@ -293,7 +295,7 @@ class Model:
         rough, shine = (("glossinessFactor", "specularGlossinessTexture") if glossy else
                         ("roughnessFactor", "metallicRoughnessTexture"))
         glass = material.get("extensions", {}).get(GLASS) or {}
-        passes = _factor(glass, "transmissionFactor", 0)     # where nothing passes, its picture says nothing either
+        passes = _factor(glass, "transmissionFactor", 0) * self.shaded      # with 0 its picture says nothing either
         strength = _factor(shade or {}, "strength", 1, whose=" of its occlusionTexture")
         bumps = _named(material.get("normalTexture"))
         light, power = _glow(material)

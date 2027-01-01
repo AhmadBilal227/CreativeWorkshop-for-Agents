@@ -24,8 +24,8 @@ Each command makes two files: `robot.mesh.glb`, the model, and `robot.maps.zip` 
 | `emissive.png` | What glows, and in which colour; all else is black | Emissive | sRGB |
 
 The model itself holds the colour, and one picture with the occlusion, roughness and metallic in its red, green and blue
-channels. If it has bumps or a glow, it also gets a picture for each, a black one where a material names a glow that
-gives no light. The ZIP has all six in any case.
+channels. If it has bumps or a glow, it also gets a picture for each. That of the glow can be black, where materials are
+merged and one names a glow that gives no light. The ZIP has all six in any case.
 
 `normal.png` holds the bumps with their strength, turned to the shared layout. Where the bumps had another layout, the
 model also gets fresh tangents, the directions that the picture is read by. They follow MikkTSpace, the standard of game
@@ -62,7 +62,8 @@ The size saves the most time, so choose it first:
 - `--size 2048`, the default, is for a finished model that is seen on a monitor.
 - `--size 4096` is for a model that is seen from very near. It needs about 2 GB of memory.
 - `--size 8192` is for a large model that is seen from very near on a strong computer. It needs 2.5 to 3.5 GB of memory,
-  and the finished model up to 1.4 GB of graphics memory, which phones and many browsers do not have.
+  and the finished model about 1.4 GB of graphics memory, more with old pictures that stay. Phones and many browsers may
+  not have that.
 
 Twice the size takes two to three times as long, and from 2048 on about four times. At 8192 the scene below takes about
 eleven minutes with `clean`.
@@ -99,14 +100,16 @@ since their pixels are seen larger: twice as many up to 1448 pixels, and four ti
   the layout is smaller than a pixel, if surfaces that look different share pixels, or if the surfaces of the layout add
   up to more than 16 times the picture.
 - Surfaces that share a place on a kept layout, such as mirrored halves or equal bolts, show one shade. If at least 2%
-  of the surface shares its place, the bake first tries on a small map how each is shaded. Where they are shaded alike,
-  which is usual, one of them gives the shade and the bake takes hardly longer. Where they are not, it draws the shade
-  of each for itself, and the map holds the average. That takes two to four times as long. If less than 2% shares its
-  place, the surface drawn last gives the shade.
+  of the surface shares its place, the bake first tries on a small map how each is shaded. If all on a place are shaded
+  alike, which is usual, one of them gives the shade and the bake takes hardly longer. If one is not, or if the small
+  map cannot tell, as with more than 32 on one place, it draws the shade of each for itself, and the map holds the
+  average. That takes two to four times as long. Of more than 32 on one place, 32 from all over the file stand for the
+  rest. If less than 2% of the surface shares its place, the surface drawn last gives the shade.
 - If that average would be off by more than 25 of 255 on more than 2% of the surface, as with a wall picture that is
   used in bright and in dark places, `auto` makes a new layout. The detail of the old one may be lost then:
   `--layout keep` or `--occlusion keep` keeps it. With `--occlusion keep` or `none` nothing is tried, since no shade is
-  baked.
+  baked. Strips narrower than a pixel of the small map, about 8 pixels at 2048, show the average without a warning and
+  without a new layout.
 - `--layout keep` uses the layout even if surfaces that look different share a place in it. The one drawn last then
   gives the colour and the other values, and all of them show it. It is refused if a part has no layout, if a corner
   lies outside the picture, or if the surfaces of the layout add up to more than 16 times the picture.
@@ -143,13 +146,15 @@ changes stays alone.
 - **Pieces are too small for a pixel**, with their share of the surface. They may show the colour around them. Choose a
   larger `--size`, up to 8192.
 - **The pictures of this model take much graphics memory**, with the amount. This comes only above 4096. Old pictures
-  that stay in the model count too.
+  that stay in the model count too. It says "at least" when one of them is too large or of a kind that is not opened
+  here.
 - **Pixels are used by surfaces that look different there**, in their materials, in the colours of their corners or in
   the places of their pictures. This comes only with `keep`. Where such surfaces share a place, all show the look of one
   of them. Choose `auto` or `new`.
 - **Surfaces share their place with others that are shaded otherwise**, with their share of the surface. They show an
-  average. This comes with `keep`, where `auto` and `new` make a new layout, and with `auto` if the model falls into too
-  many pieces for a new layout of this size. Then choose a larger `--size`.
+  average. With `keep`, choose `auto` or `new`. With `auto` it comes only if no new layout could be made: the model
+  falls into too many pieces for this size, or a picture that stays in the file names its layout by a broken number. The
+  warning says which, and what to do.
 - **Bumps or a glow stay on their old layout**, with the material and the reason. They look as before.
 - **Materials are left**, and in what they differ. Make that the same in a 3D program if you want fewer.
 - **Parts move apart**, or a mesh stands in several of them. See "Occlusion".
@@ -187,7 +192,8 @@ changes stays alone.
   `--reach` and `--near` are shares of its own longest side.
 - Hard and smooth edges follow the file. A sheet that is seen from both sides gets the shade of its front.
 - See-through parts let light through, and so does glass (a material with transmission), also when it is coloured or
-  thick. Only the share of the material that is not metal counts as glass.
+  thick. Only the share of the material that is not metal counts as glass. With `--occlusion keep` or `none` glass
+  changes nothing in the maps.
 
 Parts closer together than `--near` do not shade each other. So a decal, or a painted line on its own strip, leaves no
 black under it. The default is a ten-thousandth of the longest side: 0.4 mm on a table of 4 m. Raise it for decals that
@@ -223,14 +229,16 @@ plate half as thick as the reach 75% of the light is left, under a thinner one o
   cannot be told before it is opened is refused (`picture.unreadable`): AVIF, HEIC, DDS, JPEG 2000, HDR or EXR. An AVIF
   is refused also when the file names a plain PNG as its fallback.
 - A picture with more pixels than 8192 by 8192 is refused as well. If only bumps or a glow use a picture that breaks one
-  of these two rules, the model is baked and they stay as they are.
+  of these two rules, the model is baked and they stay as they are. A picture that the maps do not need refuses nothing:
+  that of the occlusion with `--occlusion none`, and that of glass with `--occlusion keep` or `none`.
 - A model with more than a million triangles is refused. Make it lighter in a 3D program first. For a model without
   pictures, bones and movements, `3d.mesh.decimate` does it too.
 - A scan that falls into too many pieces for the maps is refused. Choose a larger `--size`, or make it lighter.
 - In a GLB or glTF, a part without a material is baked as metal, since the format says so. After `3d.uv.unwrap` the same
   part is no metal. If the part is not metal, give it a material that says so.
 - A movement that changes a baked value of a material that the parts show, such as its colour, is refused
-  (`model.animated-material`). Bake the model without that movement.
+  (`model.animated-material`). Bake the model without that movement. A click that changes one is not refused, and then
+  works on top of the maps: a part that it turns red shows its baked colour times red.
 
 ## Rare cases
 

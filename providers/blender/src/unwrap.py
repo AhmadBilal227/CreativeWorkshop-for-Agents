@@ -316,6 +316,8 @@ def pack(shape, copy, flat, size, gap, outlines):
         for _ in range(2):
             new = _repack(copy, flat, "CONCAVE", "ADD", margin)
             grown = math.sqrt(used(new) / used(flat))
+            if not grown > 0:       # an answer without any area, or with places that are no numbers
+                break
             kept = margin * 2 * size * grown
             if kept >= gap - 0.01:
                 found.append(new)
@@ -443,7 +445,8 @@ def _load(content, work):
     except RuntimeError:
         image = None
     if image is None or not image.size[0]:
-        raise Unreadable("a picture of this model is missing or damaged", "model.missing-files", "export it as glb with its pictures inside")
+        raise Unreadable("a picture of this model is missing or damaged", "model.missing-files",
+                         "export it as glb with its pictures inside")
     return image
 
 
@@ -455,7 +458,8 @@ def _look_up(join, image, ways, sharp, layer):
         x, y, _ = join("ShaderNodeSeparateXYZ", place)
         place = join("ShaderNodeCombineXYZ", _go_on(join, x, across), _go_on(join, y, down))[0]
     kind = {33071: "EXTEND", 33648: "MIRROR"}.get(across, "REPEAT") if across == down else "EXTEND"
-    return join("ShaderNodeTexImage", place, extension=kind, interpolation="Closest" if sharp else "Linear", image=image)
+    return join("ShaderNodeTexImage", place, extension=kind, interpolation="Closest" if sharp else "Linear",
+                image=image)
 
 
 def _go_on(join, value, how):
