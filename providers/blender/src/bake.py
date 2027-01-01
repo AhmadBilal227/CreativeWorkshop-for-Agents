@@ -15,7 +15,7 @@ from PIL import Image
 import glb
 import unwrap
 
-RAYS = {"draft": 16, "fast": 64, "clean": 256, "finest": 1024}      # for each pixel of the occlusion
+RAYS = {"draft": 8, "fast": 32, "clean": 64, "finest": 256}      # for each pixel of the shade in a map of 2048
 # Blender gives a pixel to one triangle and stays inside it, so a border between two would be a row of steps with any
 # number of rays. Each map is therefore drawn in several passes, each with the layout moved by a part of a pixel. This
 # many in each direction, for the maps that only take over values:
@@ -79,12 +79,13 @@ def meets(flat, size, looks):
     return any(around(flat + np.divide(look.move, size), size, NEAR).any() for look in looks)
 
 
-def own_layout(model, shape, size, keep=False, side=4):
+def own_layout(model, shape, size, keep=False, side=4, stays=({}, {})):
     """The file's own places for the corners, from the bottom left, and how many pixels more than one surface uses.
 
     None and the reason when the layout does not serve: where surfaces that look different share a pixel, one has no
     room, or none is met by the passes, side in each direction. That has no tolerance: a small share of a model can be
-    its eye or its lettering. With keep, only a layout that nothing can be drawn on is turned down."""
+    its eye or its lettering. With keep, only a layout that nothing can be drawn on is turned down. stays is what the
+    function of that name returned: what keeps its old picture is not in the maps, so it looks different there."""
     places = [model.spots(part, {}) for part in model.parts]
     if any(spots is None for spots in places):
         return None, "a part of this model has no layout to keep" if keep else "a part has no layout"
@@ -119,7 +120,7 @@ def own_layout(model, shape, size, keep=False, side=4):
             return None, "the layout is smaller than a pixel at this size"
     shared = shared_pixels(flat, size)
     if shared and not keep:
-        mixed = mixed_pixels(model, drawn, spots, size)
+        mixed = mixed_pixels(model, drawn, spots, size, stays)
         if mixed:
             return None, _count(mixed, "pixel is", "pixels are") + " used by surfaces that look different there"
     return flat, shared
@@ -135,32 +136,33 @@ def shared_pixels(flat, size):
     return int(_shared(flat, size).sum())
 
 
-def _seen(model):
-    """What the maps read at the corners of all triangles of the file: twelve numbers for each corner.
+def _seen(model, stays=({}, {})):
+    """What the maps read at the corners of all triangles of the file: sixteen numbers for each corner.
 
-    The four of the tint, and the place in the pictures of colour, shine, shade and glass. What a part does not read is
-    the same everywhere, since it makes no difference in the maps."""
+    The four of the tint, and the place in the pictures of colour, shine, shade, glass, glow and bumps. What a part
+    does not read is the same everywhere, since it makes no difference in the maps."""
     found = []
-    for part in model.parts:
+    for part, (glow, _) in zip(model.parts, _glows(model, stays)):
         matter, (_, _, tint) = model.matter(part), model.colour(part)
         holder, picture, _ = glb._slot(model._material(part.primitive))
         if not model.see_through(part.primitive):
             tint = np.c_[tint[:, :3], np.ones(len(tint))]
         places = [np.zeros((len(part.own), 2)) if _way(model, part, info) is None else model.spots(part, info)
-                  for info in (holder.get(picture), matter.shine, matter.shade, matter.glass)]
+                  for info in (holder.get(picture), matter.shine, matter.shade, matter.glass, glow,
+                               _bumps(model, part, stays))]
         found.append(np.concatenate((tint, *places), 1)[part.corners])
     return np.concatenate(found)
 
 
-def mixed_pixels(model, drawn, flat, size):
+def mixed_pixels(model, drawn, flat, size, stays=({}, {})):
     """How many pixels lie under triangles that look different there. Lines are not in flat and do not count."""
     shared = np.flatnonzero(_shared(flat, size)[::-1])      # rows from the bottom, as _cover counts them
     if not len(shared):
         return 0
-    looks = np.repeat(_drawn_looks(model), [len(part.corners) for part in model.parts])[drawn]
-    seen = np.dstack((np.repeat(looks[:, None], 3, 1), _seen(model)[drawn]))
-    seen /= [0.5] + [1 / 512] * 4 + [1e-4] * 8      # the look, the tint and the places: more than 1 apart is different
-    # Of these 13 numbers mostly two are left: what is the same everywhere or equal to another says nothing new.
+    looks = np.repeat(_drawn_looks(model, stays), [len(part.corners) for part in model.parts])[drawn]
+    seen = np.dstack((np.repeat(looks[:, None], 3, 1), _seen(model, stays)[drawn]))
+    seen /= [0.5] + [1 / 512] * 4 + [1e-4] * 12     # the look, the tint and the places: more than 1 apart is different
+    # Of these 17 numbers mostly two are left: what is the same everywhere or equal to another says nothing new.
     rows = []
     for row in np.moveaxis(seen, 2, 0):
         if np.ptp(row) > 0 and not any(np.array_equal(row, other) for other in rows):
@@ -188,26 +190,52 @@ def mixed_pixels(model, drawn, flat, size):
     return int((high - low > 1).any(0).sum())
 
 
-def _drawn_looks(model):
+def _drawn_looks(model, stays=({}, {})):
     """A number for each part, the same for all whose materials give the same maps.
 
     Only what dress and matter read counts, with what the format says where a material is silent. A material also holds
-    bumps, glow and notes, which stay as they are for each part."""
+    notes, which stay as they are for each part, and the strength of its glow, which is not in the map."""
     numbers, found = {}, []
-    for part in model.parts:
+    for part, (glow, light) in zip(model.parts, _glows(model, stays)):
         material, matter = model._material(part.primitive), model.matter(part)
         holder, picture, factor = glb._slot(material)
         colour, shade = holder.get(factor, [1, 1, 1, 1]), _way(model, part, matter.shade)
         glass = material.get("extensions", {}).get("KHR_materials_transmission") or {}
-        passes = glass.get("transmissionFactor") or 0
+        passes, bumps = glass.get("transmissionFactor") or 0, _bumps(model, part, stays)
         look = [colour[:3], _way(model, part, holder.get(picture)),
                 model.see_through(part.primitive) and [colour[3:], matter.cutoff],      # opacity counts nowhere else
                 matter.glossy, matter.rough, matter.metal, _way(model, part, matter.shine),
                 shade and [shade, matter.strength],
-                passes and [passes, _way(model, part, glass.get("transmissionTexture"))]]
+                passes and [passes, _way(model, part, glass.get("transmissionTexture"))],
+                light, _way(model, part, glow),
+                bumps and [_way(model, part, bumps), matter.height]]
         same = json.dumps(json.loads(json.dumps(look), parse_int=float))        # 1 is 1.0
         found.append(numbers.setdefault(same, len(numbers)))
     return found
+
+
+def _glows(model, stays=({}, {})):
+    """For each part the picture of its glow or None, and the light that this is multiplied by.
+
+    A picture that the part cannot show, or that no light shines through, counts as not there. So does one whose places
+    cannot be read, since nothing may be refused for it. stays is what the function of that name returned: a glow that
+    keeps its old picture is black in the map."""
+    parts, found = {part.primitive.get("material"): part for part in model.parts}, []
+    lights = {number: (0, 0, 0) if number in stays[1] else model.lamp(part)[0]
+              for number, part in parts.items()}        # thousands of parts can share one
+    for part in model.parts:
+        light, info = lights[part.primitive.get("material")], model.matter(part).glow
+        found.append((info if any(light) and _shows(model, part, info) else None, light))
+    return found
+
+
+def _bumps(model, part, stays=({}, {})):
+    """The picture of the bumps that the map shows on this part, or None.
+
+    One that the part has no places for counts as not there. So does one whose places cannot be read, and one that
+    stays in the file as it is. stays is what the function of that name returned."""
+    info = model.matter(part).bumps
+    return info if part.primitive.get("material") not in stays[0] and _shows(model, part, info) else None
 
 
 def _way(model, part, info):
@@ -351,14 +379,16 @@ def stage(model, drawn, flat):
     """The model as one object for the bake, and around it the other copies of its meshes, which only shade it.
 
     Each triangle has three points of its own. Returns the object; order, which says for each triangle of flat which of
-    its corners comes first, second and third; and each Blender mesh with the triangles that it holds."""
+    its corners comes first, second and third; each Blender mesh with the triangles that it holds; and for each mesh of
+    the file its triangles and the 3 by 3 that turns and stretches them to where they are baked."""
     local = np.concatenate([part.points[part.corners] for part in model.parts])[drawn]
     told = [model.normals(part) for part in model.parts]
     told = np.concatenate([np.zeros((len(part.corners), 3, 3)) if rows is None else rows[part.corners]
                            for part, rows in zip(model.parts, told)])[drawn]
     points, order = np.empty_like(local), np.tile(np.arange(3), (len(local), 1))
-    copies = []
+    copies, turns = [], []
     for own, place, others in _arrange(model, drawn, local):
+        turns.append((own, place[:3, :3]))
         points[own] = local[own] @ place[:3, :3].T + place[:3, 3]
         told[own] = told[own] @ np.linalg.inv(place[:3, :3])        # a stretched surface faces another way than a point
         if np.linalg.det(place[:3, :3]) < 0:        # a mirrored triangle would face inwards
@@ -384,7 +414,7 @@ def stage(model, drawn, flat):
             other.parent = thing            # which stands at the origin. Without a parent Blender drops a slant
             other.matrix_parent_inverse = Matrix(place @ np.linalg.inv(fit))
             bpy.context.scene.collection.objects.link(other)
-    return thing, order, meshes
+    return thing, order, meshes, turns
 
 
 def _arrange(model, drawn, local):
@@ -458,6 +488,15 @@ def _one_long(rows):
     return rows / np.maximum(np.linalg.norm(rows, axis=-1, keepdims=True), 1e-300)
 
 
+def _sound(points, told):
+    """The normals of the file, and that of the triangle where there is none or a broken one."""
+    a, b, c = points.transpose(1, 0, 2)
+    flat = _one_long(np.cross(b - a, c - a))[:, None]
+    # Not as _facing has it: a viewer also takes a normal that points to the back as it is.
+    told = np.zeros_like(points) if told is None else np.where(np.isfinite(told).all(2, keepdims=True), told, 0)
+    return np.where(told.any(2, keepdims=True), told, flat)
+
+
 def _across(rows, facing):
     """These directions laid square to the normals, one long, or nothing where only rounding is left of them."""
     rows = _one_long(rows)
@@ -473,10 +512,7 @@ def frames(points, told, places):
     normals in the file, or None, and places those in the layout, counted from the bottom left."""
     # Not made by Blender: above 10,000 triangles the last digits of its tangents differ from run to run.
     a, b, c = points.transpose(1, 0, 2)
-    flat = _one_long(np.cross(b - a, c - a))[:, None]
-    # Not as _facing has it: a viewer also takes a normal that points to the back as it is.
-    told = np.zeros_like(points) if told is None else np.where(np.isfinite(told).all(2, keepdims=True), told, 0)
-    told = np.where(told.any(2, keepdims=True), told, flat)
+    told = _sound(points, told)
     facing = _one_long(told)
     even = places / (np.abs(places).max() or 1)         # or the product of two could be too large for a number
     one, two = even[:, 1] - even[:, 0], even[:, 2] - even[:, 0]
@@ -554,6 +590,60 @@ def poses(model):
         if any(np.abs(shape - shapes[0]).max() > 1e-3 for shape in shapes):
             stretched.add(number)
     return mirrored, stretched
+
+
+def relief(thing, order, model, drawn, places, turns, kept, stays):
+    """Give the object of stage what the way out "bumps" reads at its corners: the frames in which the file holds its
+    bumps, those in which the map will hold them, and how strong the bumps are.
+
+    places are those that go into the file for each part, and kept says that they are its own first layout. turns is
+    what stage returned, stays what the function of that name returned. Returns for each part what the writer does with
+    its tangents: new rows (n, 3, 4) for the corners of its triangles, None to leave them as they are, or False to take
+    them out."""
+    tangents, mirrored = [None] * len(model.parts), poses(model)[0]
+    counts = [len(part.corners) for part in model.parts]
+    # at each corner the normal, for each of the two frames its tangent and sign, and the strength in three directions
+    corners = np.zeros((sum(counts), 3, 14))
+    for n, (part, spots, rows) in enumerate(zip(model.parts, places, np.split(corners, np.cumsum(counts)[:-1]))):
+        info = _bumps(model, part, stays)
+        if info is None:
+            continue
+        points, told = part.points[part.corners], model.normals(part)
+        told = None if told is None else told[part.corners]
+        old = new = own_frames(model, part, info)
+        # Where the picture lies on the layout of the maps already, the map takes over the frames of the file, whatever
+        # they are. So its numbers come back as they were.
+        if told is None or not (kept and _as_it_lies(info)):
+            new = frames(points, told, spots * (1, -1) + (0, 1))        # glTF counts from the top
+            # The format allows no tangents without normals. Beside a mirrored copy a viewer has to make them itself,
+            # see poses.
+            tangents[n] = False if told is None or part.mesh in mirrored else np.dstack(new)
+        # A stronger one looks the same, and its square would be too large for a number of the shader.
+        height = np.clip(model.matter(part).height, -1e6, 1e6)
+        rows[:] = np.dstack((_sound(points, told), *old, *new, np.broadcast_to((height, height, 1), points.shape)))
+    if not corners.any():
+        return tangents         # no bumps are drawn at all
+    facing, *both, scale = np.split(corners[drawn], (3, 7, 11), 2)
+    for own, turn in turns:
+        facing[own] = facing[own] @ np.linalg.inv(turn)
+        for frame in both:
+            frame[own, :, :3] = frame[own, :, :3] @ turn.T
+            if np.linalg.det(turn) < 0:         # a mirror turns round the cross product of the other two
+                frame[own, :, 3] *= -1
+    facing = _one_long(facing)
+    given = {"bump scale": scale, "facing": facing}
+    for name, frame in zip(("old", "new"), both):
+        right = _one_long(frame[:, :, :3])
+        given |= {f"{name} right": right, f"{name} up": _one_long(np.cross(facing, right) * frame[:, :, 3:])}
+    for name, rows in given.items():
+        rows = np.take_along_axis(rows, order[:, :, None], 1)
+        unwrap._write(thing.data.attributes.new(name, "FLOAT_VECTOR", "CORNER").data, "vector", rows)
+    return tangents
+
+
+def _as_it_lies(info):
+    """Whether a picture is read from the first layout just as that is."""
+    return not glb._layer(info) and "KHR_texture_transform" not in info.get("extensions", {})
 
 
 def _loose(name, points):
@@ -715,18 +805,20 @@ def _measure(file, name):
                          "make this picture smaller first")
 
 
-def dress(meshes, order, model, drawn, work, near, reach):
+def dress(meshes, order, model, drawn, work, near, reach, stays):
     """Give the meshes of stage their materials and the numbers at their corners.
 
     Surfaces closer together than near do not shade each other, and those as far apart as reach no longer do, both in
-    units of stage. Returns whether something is see-through, and the three numbers of each way out that gives the same
-    ones on every triangle: "colour", "clear" or "values". To bake such a map would only cost time."""
+    units of stage. stays is what the function of that name returned: where a glow keeps its old picture, the map is
+    black, and where bumps do, it is flat. Returns whether something is see-through, and the three numbers of each way
+    out that gives the same ones on every triangle: "colour", "clear", "values", "glow" or "bumps", whose numbers are a
+    direction. To bake such a map would only cost time."""
     materials, images, skins, see_through = {}, {}, [], False
-    # places in the pictures of colour, metal, occlusion and glass
-    spots = {"before": [], "shine": [], "shade": [], "glass": []}
-    numbers = {"tint": [], "clear": [], "matter": []}
+    # places in the pictures of colour, metal, occlusion, glass, glow and bumps
+    spots = {"before": [], "shine": [], "shade": [], "glass": [], "glow": [], "bumps": []}
+    numbers = {"tint": [], "clear": [], "matter": [], "light": []}
     # for each way out what every part gives at its corners, or None where a picture has a say
-    given = {"colour": [], "clear": [], "values": []}
+    given = {"colour": [], "clear": [], "values": [], "glow": [], "bumps": []}
 
     @functools.cache
     def opened(number, values):
@@ -738,17 +830,19 @@ def dress(meshes, order, model, drawn, work, near, reach):
         source = glb._source(model.json["textures"][number]), values
         if source not in images:
             images[source] = unwrap._load(content, work)
+            # Else Blender darkens the colours of a glow by its opacity. What needs the opacity reads it by itself.
+            images[source].alpha_mode = "CHANNEL_PACKED"
             if values:
                 images[source].colorspace_settings.name = "Non-Color"
         return images[source], ways, sharp
 
-    def find(name, part, info):
+    def find(name, part, info, values=True):
         """The picture that info names, opened, if the part has the layout for it."""
         places = model.spots(part, info)
         spots[name].append((np.zeros((len(part.own), 2)) if places is None else places)[part.corners])
-        return None if places is None else opened(info["index"], True)
+        return None if places is None else opened(info["index"], values)
 
-    for part in model.parts:
+    for part, (glow, light) in zip(model.parts, _glows(model, stays)):
         number, places, tint = model.colour(part)
         spots["before"].append((np.zeros((len(part.own), 2)) if places is None else places)[part.corners])
         matter = model.matter(part)
@@ -770,12 +864,19 @@ def dress(meshes, order, model, drawn, work, near, reach):
         given["clear"].append(numbers["clear"][-1][:, :, :3] if number is None else None)
         rough, metal = 1 - values[0] if matter.glossy else values[0], values[1]
         given["values"].append(None if shine or shade else np.tile((1, rough, metal), (len(part.corners), 3, 1)))
+        glow = find("glow", part, glow, False)
+        numbers["light"].append(np.tile((*light, 1), (len(part.corners), 3, 1)))
+        given["glow"].append(None if glow else np.tile(light, (len(part.corners), 3, 1)))
+        bumps = find("bumps", part, _bumps(model, part, stays))
+        given["bumps"].append(None if bumps else np.tile((0, 0, 1), (len(part.corners), 3, 1)))
         # Only what changes the nodes makes another material: thousands of plain ones would take minutes to prepare.
-        kind = number, shine, shade, matter.glossy, clear, matter.cutoff is not None, passes, glass
+        kind = number, shine, shade, matter.glossy, clear, matter.cutoff is not None, passes, glass, glow, bumps
         if kind not in materials:
             material = unwrap._material(None if number is None else opened(number, False), clear, work)
             metal = _add_values(material, shine, shade, matter.glossy)
             _add_shade(material, matter.cutoff is not None, near, passes, glass, metal, reach)
+            _add_glow(material, glow)
+            _add_bumps(material, bumps)
             materials[kind] = len(materials), material
         skins.append(np.full(len(part.corners), materials[kind][0]))
     for name, rows in spots.items():
@@ -872,6 +973,51 @@ def _add_shade(material, cuts, near, glassy, glass, metal, reach):
     material.cycles.emission_sampling = "NONE"      # as lamps too, the surfaces would lose some of their shade
 
 
+def _add_glow(material, picture):
+    """One more way out of a material: what glows, the picture or None times the light of Model.lamp."""
+    tree = material.node_tree
+    join = functools.partial(unwrap._join, tree)
+    light = join("ShaderNodeVertexColor", layer_name="light")[0]
+    if picture:
+        light = join("ShaderNodeVectorMath", light, unwrap._look_up(join, *picture, "glow")[0], operation="MULTIPLY")[0]
+    join("ShaderNodeEmission", light)[0].node.name = "glow"
+
+
+def _add_bumps(material, picture):
+    """One more way out of a material: where its bumps point, as numbers from 0 to 1, in the frames that relief gave.
+
+    picture is None where no bumps are drawn: there it gives flat ones."""
+    tree = material.node_tree
+    join = functools.partial(unwrap._join, tree)
+
+    def vector(operation, *sources):
+        return join("ShaderNodeVectorMath", *sources, operation=operation)[0]
+
+    def same(number):
+        return join("ShaderNodeCombineXYZ", number, number, number)[0]
+
+    def corner(name):
+        return join("ShaderNodeAttribute", attribute_name=name)[1]
+    bumps = join("ShaderNodeCombineXYZ", 0.5, 0.5, 1)[0]
+    if picture:
+        # Between the corners they get shorter. A viewer makes each one long again before it uses them.
+        facing, *old, right, up = (vector("NORMALIZE", corner(name))
+                                   for name in ("facing", "old right", "old up", "new right", "new up"))
+        bumps = vector("MULTIPLY_ADD", unwrap._look_up(join, *picture, "bumps")[0], same(2), same(-1))
+        shares = join("ShaderNodeSeparateXYZ", vector("MULTIPLY", bumps, corner("bump scale")))
+        aim = functools.reduce(functools.partial(vector, "ADD"),
+                               [vector("SCALE", way, share) for way, share in zip((*old, facing), shares)])
+        # Between the corners the three directions of a frame also lean towards each other, and a viewer adds them up as
+        # they are. Only the exact inverse undoes that: these three products, and the sign of the determinant.
+        ways = [vector("CROSS_PRODUCT", *two) for two in ((up, facing), (facing, right), (right, up))]
+        side = join("ShaderNodeMath", vector("DOT_PRODUCT", right, ways[0]), operation="SIGN")[0]
+        bumps = join("ShaderNodeCombineXYZ", *(vector("DOT_PRODUCT", aim, way) for way in ways))[0]
+        bumps = vector("MULTIPLY_ADD", vector("NORMALIZE", vector("SCALE", bumps, side)), same(0.5), same(0.5))
+    glow = tree.nodes.new("ShaderNodeEmission")
+    glow.name = "bumps"
+    tree.links.new(bumps, glow.inputs["Color"])
+
+
 def _target(material, picture):
     """Tell a material which picture to draw on: that of its node which is active and selected."""
     nodes = material.node_tree.nodes
@@ -880,19 +1026,22 @@ def _target(material, picture):
     nodes.active = node
 
 
-def passes(model, pictures, size, way, most):
+def passes(model, pictures, size, way, most, stays=({}, {})):
     """How many passes in each direction this way out needs on the model's own layout: 1, 2 or 4, but not above most.
 
     Where every picture is 1, 2 or 4 times as wide and as high as the maps and lies on that layout as it is, this many
     look at the middles of its pixels, and it comes back as it was. More would only blur it. pictures is what
-    check_pictures returned."""
+    check_pictures returned, and stays what the function of that name did."""
     sides, painted = set(), False
-    for part in model.parts:
+    shown = ([[info] for info, _ in _glows(model, stays)] if way == "glow" else
+             [[_bumps(model, part, stays)] for part in model.parts] if way == "bumps" else
+             [_pictures(model, part, way) for part in model.parts])
+    for part, infos in zip(model.parts, shown):
         painted |= way in ("colour", "clear") and "COLOR_0" in part.primitive["attributes"]
-        for info in _pictures(model, part, way):
-            if _way(model, part, info) is None:
+        for info in infos:
+            if _way(model, part, info) is None or pictures[info["index"]] is None:      # such bumps or glow stay
                 continue
-            if glb._layer(info) or "KHR_texture_transform" in info.get("extensions", {}):
+            if not _as_it_lies(info):
                 return most
             sides |= {max(length / size, 1) for length in pictures[info["index"]][0]}
     # Triangles side by side can have colours of their own at the corners. Without a picture nothing gets blurred, so
@@ -901,11 +1050,11 @@ def passes(model, pictures, size, way, most):
     return min(int(side), most) if len(sides) < 2 and side in (1, 2, 4) else most
 
 
-def crossed(model, drawn, flat, size, looks):
+def crossed(model, drawn, flat, size, looks, stays=({}, {})):
     """The pixels in which these passes meet parts that look different, rows from the top, or None where there are none.
 
     There a single pass would leave a border of steps."""
-    kinds = np.repeat(_drawn_looks(model), [len(part.corners) for part in model.parts])[drawn].astype(np.int32)
+    kinds = np.repeat(_drawn_looks(model, stays), [len(part.corners) for part in model.parts])[drawn].astype(np.int32)
     if not np.ptp(kinds):
         return None
     low, high = np.full((size, size), len(model.parts), np.int32), np.full((size, size), -1, np.int32)
@@ -914,6 +1063,13 @@ def crossed(model, drawn, flat, size, looks):
             np.minimum.at(low, (size - 1 - y, x), kinds[number])
             np.maximum.at(high, (size - 1 - y, x), kinds[number])
     return high > low if (high > low).any() else None
+
+
+def rays(quality, size):
+    """How many rays each pixel of the shade gets. A smaller map gets more, since a pixel of it is seen larger.
+
+    A larger one gets no fewer: who makes it goes nearer. Always a power of two, which spreads the rays best."""
+    return RAYS[quality] * min(4, 2 ** max(0, round(np.log2(2048 / size))))
 
 
 def picture_looks(side):
@@ -956,12 +1112,21 @@ def _pass(thing, way, picture, look, kind, seed=0):
     return rows.reshape(size, size, 4)[::-1, :, :3]
 
 
-def draw(thing, way, size, looks, kind="EMIT", how="plain", weight=None):
+def _nothing_shades(rows, drawn):
+    """Whether no two of the drawn pixels side by side show any shade, not even one that is too light for the map.
+
+    One alone is no shade: it comes from a ray that starts just at an edge."""
+    dark = drawn & (rows[:, :, 0] < 1 - 1 / 510)
+    return not ((dark[1:] & dark[:-1]).any() or (dark[:, 1:] & dark[:, :-1]).any())
+
+
+def draw(thing, way, size, looks, kind="EMIT", how="plain", weight=None, stop=None):
     """The light that comes out this way, on average over these passes: bytes, rows from the top, and what was drawn.
 
     With the kind DIFFUSE it is the light that the shade leaves. how is that of _bytes. weight names another way out,
     drawn in the same passes: the more its red gives, the more a pass counts. Its own average comes back as a fourth
-    channel."""
+    channel. stop is a question about the numbers of a pass and what it drew. If the answer is yes for all passes of a
+    tile that have the move of the first one, the others are left out, and what was drawn is 1."""
     def places():           # asked for each time, since Blender may move them in memory during a bake
         return thing.data.uv_layers[unwrap.LAYOUT].uv
     # As double numbers: the way into a tile then rounds nothing, and a map of one tile is drawn just at its places.
@@ -980,7 +1145,11 @@ def draw(thing, way, size, looks, kind="EMIT", how="plain", weight=None):
         own = np.s_[top:top + tile, left:left + tile]
         high, wide = there[own].shape
         total, times = np.zeros((tile, tile, 4), np.float32), np.zeros((tile, tile, 1), np.uint8)
+        enough = stop is not None           # so far each pass had the move of the first one, and a yes
         for look in looks:
+            if enough and look.move != looks[0].move:
+                total[:, :, :3] = total[:, :, 3:]
+                break
             # in pixels of the map, which a layout counts from the bottom, and then as a share of the tile
             unwrap._write(places(), "vector", (flat * size + look.move - (left, size - top - tile)) / tile)
             rows = _pass(thing, way, picture, look, kind, number)         # else each tile has the same grain
@@ -999,7 +1168,9 @@ def draw(thing, way, size, looks, kind="EMIT", how="plain", weight=None):
             total[:, :, :3] += rows.clip(0, 1) * counts
             total[:, :, 3:] += counts
             times += drawn
-        rows = _bytes(total[:, :, :3] / np.maximum(total[:, :, 3:], 1e-6), how)
+            enough = enough and stop(rows, drawn[:, :, 0])
+        rows = total[:, :, :3] / np.maximum(total[:, :, 3:], 1e-6)
+        rows = _bytes(rows * 2 - 1 if how == "bumps" else rows, how)        # a surface gives off 0 to 1, never less
         if weight:
             rows = np.dstack((rows, _bytes(total[:, :, 3:] / np.maximum(times, 1))))
         result[own], there[own] = rows[:high, :wide], times[:high, :wide, 0] > 0
@@ -1115,6 +1286,12 @@ def maps(thing, size, margin, clear, plain, looks, rays, occlusion, borders=None
     yield "occlusion", _occlusion(thing, size, margin, None if occlusion == "none" else values[:, :, 0], rays)
     yield "roughness", values[:, :, 1]
     yield "metallic", values[:, :, 2]
+    bumps, there = drawn("bumps", "bumps")
+    fill(bumps, grow(bumps, there, margin, "bumps"), "bumps")
+    yield "normal", bumps
+    glow, there = drawn("glow", "light")
+    fill(glow, grow(glow, there, margin, "light"), "light")
+    yield "emissive", glow
 
 
 def _occlusion(thing, size, margin, own, rays):
@@ -1123,7 +1300,10 @@ def _occlusion(thing, size, margin, own, rays):
         own = np.full((size, size), 255, np.uint8)
     if not rays:
         return own
-    shade, there = draw(thing, "shade", size, shade_looks(rays), "DIFFUSE")
+    looks = shade_looks(rays)
+    # Each pass sees as far as all of them, so one tells whether there is any shade, if it has enough rays to find it.
+    stop = _nothing_shades if looks[0].rays[1] >= 8 else None
+    shade, there = draw(thing, "shade", size, looks, "DIFFUSE", stop=stop)
     shade = shade[:, :, :1]
     fill(shade, grow(shade, there, margin))
     # The darker one: a picture of the file mostly holds the same shade already, and twice would be too dark.

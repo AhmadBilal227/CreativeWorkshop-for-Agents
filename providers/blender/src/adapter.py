@@ -186,17 +186,21 @@ def bake_model(path, settings, out_dir):
             _refuse_animated(model)         # a movement that changes a baked value would apply it twice
             if not bake._is_drawn(model, shape).any():
                 raise _no_surfaces()
+            unshaded = _unshaded(model, settings["occlusion"])
+            model.occlusion = settings["occlusion"] != "none"       # from here on, what is left out decides nothing
             pictures = bake.check_pictures(model)
+            stays = bake.stays(model, pictures)
             bpy.ops.wm.read_factory_settings(use_empty=True)        # not before: a refusal above needs no scene
-            flat, places, gap, props = _choose_layout(model, shape, settings)
+            flat, places, gap, props = _choose_layout(model, shape, settings, stays)
             if props["layout"] == "new":        # with a kept one the writer reads no other picture
                 model.vet_moving(baked=True)
             drawn, spots = bake.without_lines(model, shape, flat)
-            thing, order, meshes = bake.stage(model, drawn, spots)
-            clear, plain = bake.dress(meshes, order, model, drawn, work, settings["near"], settings["reach"])
+            thing, order, meshes, turns = bake.stage(model, drawn, spots)
+            clear, plain = bake.dress(meshes, order, model, drawn, work, settings["near"], settings["reach"], stays)
+            tangents = bake.relief(thing, order, model, drawn, places, turns, props["layout"] == "kept", stays)
         most = bake.PASSES[settings["quality"]]
-        sides = {way: bake.passes(model, pictures, size, way, most) if props["layout"] == "kept" else most
-                 for way in ("colour", "clear", "values") if way not in plain}
+        sides = {way: bake.passes(model, pictures, size, way, most, stays) if props["layout"] == "kept" else most
+                 for way in ("colour", "clear", "values", "glow", "bumps") if way not in plain}
         looks = {way: bake.picture_looks(side) for way, side in {**sides, "borders": most}.items()}
         # Blender draws a pixel even for a point, but then no check could find a bad bake.
         if not bake.meets(spots, size, looks["borders"]):
@@ -205,17 +209,18 @@ def bake_model(path, settings, out_dir):
                        + (", or choose the layout auto or new" if settings["layout"] == "keep" else ""))
         borders = None
         if min(sides.values(), default=most) < most:
-            borders = bake.crossed(model, drawn, spots, size, looks["borders"])
-        rays = bake.RAYS[settings["quality"]] if settings["occlusion"] == "bake" else 0
+            borders = bake.crossed(model, drawn, spots, size, looks["borders"], stays)
+        rays = bake.rays(settings["quality"], size) if settings["occlusion"] == "bake" else 0
         files, kept = {}, {}
         for name, rows in bake.maps(thing, size, max(1, gap // 2), clear, plain, looks, rays, settings["occlusion"],
                                     borders):
             files[name] = _as_png(rows)         # at once, since the numbers of all maps together take much memory
-            if name != "base_color":
+            if name in ("occlusion", "roughness", "metallic"):
                 kept[name] = rows
         tiny, share = bake.tiny(model, shape, drawn, flat, size)
-        notes = [_replaced(model, settings, props), _mixed(model, drawn, spots, settings),
-                 _blurred(bake.detail(model, drawn, spots, pictures), size), _too_small(tiny, share, size)]
+        notes = [_replaced(model, settings, props), _mixed(model, drawn, spots, settings, stays),
+                 _blurred(bake.detail(model, drawn, spots, pictures), size), _too_small(tiny, share, size),
+                 unshaded]
         notes = [note for note in notes if note]        # the other values of the reply are not printed
         packed = _as_png(np.dstack([kept[name] for name in ("occlusion", "roughness", "metallic")]))
         staged = {name: os.path.join(work, name) for name in ("model.glb", "maps.zip")}
@@ -225,7 +230,8 @@ def bake_model(path, settings, out_dir):
                 entry.create_system = 3         # else it names the system, and Windows gives other bytes
                 archive.writestr(entry, data)
         with _while_writing():      # a short carried list is found here, not before, and is the model's fault
-            model.write(staged["model.glb"], places, files["base_color"], packed, kept=props["layout"] == "kept")
+            model.write(staged["model.glb"], places, files["base_color"], packed, kept=props["layout"] == "kept",
+                        occlusion=settings["occlusion"] != "none")
         outs = {name: os.path.join(out_dir, name) for name in staged}
         for name, out in outs.items():
             os.replace(staged[name], out)
@@ -237,7 +243,7 @@ def bake_model(path, settings, out_dir):
                      "props": {"files": len(files), "width": size, "height": size}}}
 
 
-def _choose_layout(model, shape, settings):
+def _choose_layout(model, shape, settings, stays):
     """The file's own first layout or a new one, as the setting says: auto keeps one that serves.
 
     Returns the places from the bottom left, those that go into the file for each part, the gap and what to report."""
@@ -246,7 +252,7 @@ def _choose_layout(model, shape, settings):
     size, keep = settings["size"], settings["layout"] == "keep"
     flat, found = None, "a new layout was asked for"
     if settings["layout"] != "new":
-        flat, found = bake.own_layout(model, shape, size, keep, bake.PASSES[settings["quality"]])
+        flat, found = bake.own_layout(model, shape, size, keep, bake.PASSES[settings["quality"]], stays)
     if flat is not None:        # the file's own numbers for every corner, so that no point is split
         places = [model.spots(part, {})[part.corners] for part in model.parts]
         pieces = int(shape.pieces(flat)[0].max()) + 1
@@ -280,10 +286,10 @@ def _replaced(model, settings, props):
     return f"the model's own layout was replaced: {props['reason']}"
 
 
-def _mixed(model, drawn, spots, settings):
+def _mixed(model, drawn, spots, settings, stays=({}, {})):
     """What to say when a layout kept on request puts surfaces that look different on the same pixels, or None."""
     import bake
-    mixed = bake.mixed_pixels(model, drawn, spots, settings["size"]) if settings["layout"] == "keep" else 0
+    mixed = bake.mixed_pixels(model, drawn, spots, settings["size"], stays) if settings["layout"] == "keep" else 0
     return (bake._count(mixed, "pixel is", "pixels are") + " used by surfaces that look different there, so one can"
             " show the look of another; choose the layout auto or new") if mixed else None
 
@@ -315,6 +321,20 @@ def _too_small(tiny, share, size):
     return (bake._count(tiny, "piece", "pieces") + f", {share:.1%} of the surface, " + ("is" if tiny == 1 else "are")
             + " too small for a pixel of the maps and may show the colour around"
             + "; choose a larger size" * (size < LARGEST_MAPS))
+
+
+def _unshaded(model, occlusion):
+    """What to say when the map of the occlusion is white for a reason that the user may not expect, or None."""
+    import bake
+    import glb
+    infos = [(part, glb._named(model._material(part.primitive).get("occlusionTexture"))) for part in model.parts]
+    own = any(info and bake._shows(model, part, info) is not False for part, info in infos)     # also a damaged one
+    if occlusion == "keep" and not own:
+        return ("no part of this model has an occlusion picture of its own, so the map is white; choose the occlusion"
+                " bake to make one")
+    if occlusion == "none" and own:
+        return "the occlusion picture of the model was left out, as the setting says"
+    return None
 
 
 def _as_png(rows):

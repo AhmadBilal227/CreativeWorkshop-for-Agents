@@ -86,6 +86,7 @@ class Model:
         for image in self.json.get("images", []):
             if "uri" in image:
                 self._inside(image["uri"])
+        self.occlusion = True       # with False, matter says nothing of the pictures that the file has of it
         self.parts = self._parts()
 
     def _inside(self, uri):
@@ -285,7 +286,7 @@ class Model:
     def matter(self, part):
         """What the material of this part says besides its colour, or what the format says where it is silent."""
         material = self._material(part.primitive)
-        holder, shade = _slot(material)[0], material.get("occlusionTexture")
+        holder, shade = _slot(material)[0], material.get("occlusionTexture") if self.occlusion else None
         glossy = material.get("extensions", {}).get(OLD_KIND) is not None
         rough, shine = (("glossinessFactor", "specularGlossinessTexture") if glossy else
                         ("roughnessFactor", "metallicRoughnessTexture"))
@@ -511,7 +512,7 @@ class Model:
             raise Unreadable("this model points to a sampler that is not in it")
 
     def write(self, path, places, picture, packed=None, kept=False, bumps=None, glow=None, tangents=None,
-              stays=({}, {}), merge=False):
+              stays=({}, {}), merge=False, occlusion=True):
         """Save as GLB. places holds the new texture coordinates of the corners of each part, picture is a PNG file.
 
         packed is a PNG file as well: occlusion in red, roughness in green, metallic in blue. With it, the layouts of
@@ -528,7 +529,10 @@ class Model:
 
         merge gives parts whose materials say the same afterwards one material. For that each gets all the maps, where a
         plain part has flat bumps and a black glow. Returns how many materials the parts have, and with merge in what
-        those of one kind still differ, in words."""
+        those of one kind still differ, in words.
+
+        Without occlusion the materials of the parts name none any more, and the program that shows the model makes its
+        own."""
         model = self.json
         before = len(model.setdefault("bufferViews", []))
         model.setdefault("materials", []), model.setdefault("textures", []), model.setdefault("images", [])
@@ -545,7 +549,7 @@ class Model:
         # A part that has had no bumps so far has directions that nobody has read, so they may be broken.
         unread = [merge and bumps is not None and part.primitive.get("material") not in stays[0]
                   and self.matter(part).bumps is None for part in self.parts]
-        layers, again = self._dress(look, pack, kept, *others, stays, merge)
+        layers, again = self._dress(look, pack, kept, *others, stays, merge, occlusion)
         shown = {part.primitive["material"] for part in self.parts}
         left = self._merge(shown) if merge else (len(shown), [])
         old = set()
@@ -578,7 +582,8 @@ class Model:
             new[number] = look, pack, bumps if bumpy else None, (glow, *lamp) if lamp else None
         return new
 
-    def _dress(self, look, pack=None, kept=False, bumps=None, glow=None, stays=({}, {}), merge=False):
+    def _dress(self, look, pack=None, kept=False, bumps=None, glow=None, stays=({}, {}), merge=False,
+               occlusion=True):
         """Put the new pictures into the materials by their numbers: look has the colour, the others may be None.
 
         Returns the new number of each old layout that is kept, and more numbers for the old first one (see _settle)."""
@@ -603,7 +608,7 @@ class Model:
         others = {holder.get("material") for holder in lines}
         before = {number: copy.deepcopy(materials[number]) for number in shown | {choice["material"] for choice in choices}}
         for number in sorted(shown):
-            _paint(materials[number], *new[number])
+            _paint(materials[number], *new[number], occlusion)
         moved = {number: _moving(materials[number], look) for number in shown}
         # A material that lines, points or another variant use as well needs a copy that still has its own colour.
         for holder in lines:
@@ -854,11 +859,11 @@ def _slots(material):
     yield material.setdefault("pbrMetallicRoughness", {}), "baseColorTexture", "baseColorFactor"
 
 
-def _paint(material, look, pack=None, bumps=None, glow=None):
+def _paint(material, look, pack=None, bumps=None, glow=None, occlusion=True):
     """Put the new pictures into a material by their numbers: look has the colour, pack the packed values if any.
 
     bumps is None for a material that has none or keeps its own. So is glow, which else is the number of the picture and
-    what Model.lamp says."""
+    what Model.lamp says. Without occlusion the material names none, also not its old one."""
     for holder, picture, factor in _slots(material):
         holder[picture] = {"index": look}
         holder[factor] = [1, 1, 1, 1]
@@ -866,6 +871,8 @@ def _paint(material, look, pack=None, bumps=None, glow=None):
         material["pbrMetallicRoughness"].update(
             metallicRoughnessTexture={"index": pack}, metallicFactor=1, roughnessFactor=1)
         material["occlusionTexture"] = {"index": pack, "strength": 1}
+    if not occlusion:
+        material.pop("occlusionTexture", None)
     if bumps is not None:
         material["normalTexture"] = {"index": bumps}        # their scale is in the picture
     if glow is not None:
