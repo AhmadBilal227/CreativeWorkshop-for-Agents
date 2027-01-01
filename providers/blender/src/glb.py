@@ -2,6 +2,7 @@
 import base64
 import collections
 import copy
+import itertools
 import json
 import os
 import re
@@ -29,7 +30,7 @@ MOST_POWER = float(np.finfo(np.float32).max)        # of a lamp: other programs 
 SILENT = {"alphaMode": "OPAQUE", "doubleSided": False, "alphaCutoff": 0.5, "emissiveFactor": [0, 0, 0], "extras": {}}
 # In what two materials can differ after a bake, in words for the user. An extension has its own name.
 WORDS = {"alphaCutoff": "where a cut-out is cut", "doubleSided": "one- or two-sided",
-         "normalTexture": "bumps that stay on their old layout", "emissiveTexture": "the glow",
+         "normalTexture": "bumps that keep their old picture", "emissiveTexture": "the glow",
          "emissiveFactor": "the glow", LAMP: "the glow", "extras": "notes"}
 
 # What a material says about its surface besides its colour. With glossy, the old kind of material, rough and shine tell
@@ -323,13 +324,19 @@ class Model:
                     found.add(pointer[len(start):])
         return found
 
+    def _told(self):
+        """All of the file that can hold a path to one of its things, such as /materials/3/emissiveFactor, as text."""
+        places = [self.json.get(name) for name in ("animations", "extensions", "nodes", "scenes")]
+        places += [holder["extensions"] for mesh in self.json["meshes"] for holder in (mesh, *mesh["primitives"])
+                   if "extensions" in holder]       # not their lists: no path is in there, and parts can be many
+        return json.dumps(places)
+
     def _pointed(self, value=""):
         """The numbers of the materials that a movement, a graph of clicks or an extension names in a path.
 
         Each goes on changing just that material. A graph can hold {a name} there and fill the number in later, so then
         it may be any. With value, such as /emissiveFactor, only a path to that value counts."""
-        told = json.dumps([self.json.get(name) for name in ("animations", "extensions", "nodes", "scenes")])
-        found = set(re.findall(r'/materials/(?:(\d+)|\{[^/"]*)' + value, told))       # "" for {a name}
+        found = set(re.findall(r'/materials/(?:(\d+)|\{[^/"]*)' + value, self._told()))       # "" for {a name}
         return {number for number in range(len(self.json["materials"])) if "" in found or str(number) in found}
 
     def lamp(self, part):
@@ -560,6 +567,8 @@ class Model:
         # An unfamiliar extension may still refer to an original accessor by number.
         known = all(_known(name) for name in model.get("extensionsUsed", []))
         if known:
+            if merge and "/primitives" not in self._told():     # a path can name a part by its place, or count them
+                old |= self._join_parts()
             used = set(_accessors(model))
             for number in old - used:       # nothing uses the old lists any more; an entry without data keeps the numbers of the others
                 for key in ("bufferView", "byteOffset", "sparse"):
@@ -642,7 +651,7 @@ class Model:
             material = materials[number]
             rest = _rest(material)
             if number in pointed:       # the movement or the click may change no other part
-                rest |= {("a movement", number)}
+                rest |= {("a movement or a click", number)}
             into[number] = first.setdefault(rest, number)
             if into[number] == number:
                 kind = material.get("alphaMode") or "OPAQUE", GLASS in material.get("extensions", {})
@@ -762,11 +771,58 @@ class Model:
                                                {"componentType": 5126, "type": "VEC3"}, limits=True)
             target.clear()
             target.update(moves)
-        wide = len(points) > 65535
-        primitive["indices"] = self._list(order.ravel().astype("<u4" if wide else "<u2")[:, None],
-                                          {"componentType": 5125 if wide else 5123, "type": "SCALAR"}, 34963)
+        primitive["indices"] = self._order(order, len(points))
         primitive.pop("mode", None)
         return old
+
+    def _join_parts(self):
+        """Make one part of those that follow each other in a mesh and differ in nothing but their points.
+
+        Only the plain case: solid parts of one material, whose lists are of the same kinds, and nothing else is said of
+        them. So the same triangles are drawn in the same order. Returns the numbers of the lists that are left over."""
+        lists, views, old = self.json["accessors"], self.json["bufferViews"], set()
+        baked = {id(part.primitive) for part in self.parts}
+
+        def kind(primitive):        # equal for parts that can be one, and else a number of its own
+            if id(primitive) in baked and primitive.keys() == {"attributes", "indices", "material"}:
+                material = self.json["materials"][primitive["material"]]
+                if (material.get("alphaMode") or "OPAQUE") == "OPAQUE" and GLASS not in material.get("extensions", {}):
+                    own = {"bufferView": 0, "count": 0, "name": "", "max": 0}       # what may differ in a list
+                    return primitive["material"], {
+                        name: {"normalized": False, **lists[number], **own, "min": "min" in lists[number]}
+                        for name, number in primitive["attributes"].items()}
+            return id(primitive)
+
+        def content(number):
+            return self.added[-1 - views[lists[number]["bufferView"]]["buffer"]]
+
+        for mesh in self.json["meshes"]:
+            if "extensions" in mesh:        # it may name a part by its place in the mesh
+                continue
+            runs = [list(run) for _, run in itertools.groupby(mesh["primitives"], kind)]
+            mesh["primitives"] = [run[0] for run in runs]
+            for run in (run for run in runs if len(run) > 1):
+                old.update(number for part in run for number in (*part["attributes"].values(), part["indices"]))
+                starts = np.cumsum([0] + [lists[part["attributes"]["POSITION"]]["count"] for part in run])
+                order = [np.frombuffer(content(part["indices"]), KINDS[lists[part["indices"]]["componentType"]]) + start
+                         for part, start in zip(run, starts)]
+                attributes = {}
+                for name in run[0]["attributes"]:
+                    numbers = [part["attributes"][name] for part in run]
+                    first, view = lists[numbers[0]], views[lists[numbers[0]]["bufferView"]]
+                    limits = {key: [pick(column) for column in zip(*(lists[number][key] for number in numbers))]
+                              for key, pick in (("min", min), ("max", max)) if key in first}
+                    lists.append({**first, **limits, "count": int(starts[-1]), "bufferView": self._add(
+                        b"".join(map(content, numbers)), target=view["target"], byteStride=view["byteStride"])})
+                    attributes[name] = len(lists) - 1
+                run[0].update(attributes=attributes, indices=self._order(np.concatenate(order), starts[-1]))
+        return old
+
+    def _order(self, corners, count):
+        """Store which of count points the corners are, in two bytes each where that is enough."""
+        wide = count > 65535
+        return self._list(corners.ravel().astype("<u4" if wide else "<u2")[:, None],
+                          {"componentType": 5125 if wide else 5123, "type": "SCALAR"}, 34963)
 
     def _pick(self, number, points):
         accessor = self.json["accessors"][number]

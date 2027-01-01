@@ -210,7 +210,7 @@ class BakeTests(test_adapter.UnwrapTests):
     """Only the helpers of the tests above are used again."""
 
     QUICK = {"size": 128, "layout": "auto", "gap": 2, "occlusion": "none", "quality": "draft", "reach": 1,
-             "near": 0.0001}
+             "near": 0.0001, "materials": "keep"}
     ONE_SPOT = {"TEXCOORD_0": np.zeros((6, 2))}         # a plate whose corners all use one place of a picture
     NARROW = [(0, 0, 0), (1, 0, 0), (0.5, 1e-3, 0)]     # a real triangle, lower than a pixel in every map of 128
     BAKED = {}          # what once has baked, by name
@@ -919,11 +919,11 @@ class BakeTests(test_adapter.UnwrapTests):
             (look, extra(look, a=[1]), extra(look, a=[2])),
             ("where a cut-out is cut", {"alphaMode": "MASK"}, {"alphaMode": "MASK", "alphaCutoff": 0.25}),
             ("one- or two-sided", {"alphaMode": None}, {"doubleSided": True}),
-            ("bumps that stay on their old layout", bumpy, bumpy, why),
+            ("bumps that keep their old picture", bumpy, bumpy, why),
             ("the glow", lit, lit, {"stays": ({}, {1: "why"})}),
             ("the glow", lit, {**lit, "emissiveFactor": [1, 0, 0]}, {"stays": ({}, {0: "why", 1: "why"})}),
-            ("a movement", {}, {}, {"moves": ["1/alphaCutoff"]}),
-            ("a movement", {}, {}, {"moves": ["0/alphaCutoff", "1/alphaCutoff"]})]
+            ("a movement or a click", {}, {}, {"moves": ["1/alphaCutoff"]}),
+            ("a movement or a click", {}, {}, {"moves": ["0/alphaCutoff", "1/alphaCutoff"]})]
         for word, one, other, *more in apart:
             with self.subTest(word=word, other=other, more=more):
                 after, *_ = self.merged({"name": "one", **one}, {"name": "other", **other}, **dict(*more))
@@ -1037,7 +1037,9 @@ class BakeTests(test_adapter.UnwrapTests):
         def component(path):
             return {"extensions": {"ACME_button": {"target": path}}}
         colour, dark = "pbrMetallicRoughness/baseColorFactor", {"extensions": {self.LAMP: {"emissiveStrength": 4}}}
-        moved, both = (2, ["a movement"]), (2, ["a movement", "the glow"])
+        three = [(self.LEFT, {"name": name, **dark}, {"TEXCOORD_0": self.SPOTS}) for name in ("red", "green", "blue")]
+        click = "a movement or a click"
+        moved, both = (2, [click]), (2, [click, "the glow"])
         for name, more, left, used in (
                 ("the first", graph(f"/materials/0/{colour}"), moved, [0, 1, 1]),
                 ("the second", graph(f"/materials/1/{colour}"), moved, [0, 1, 0]),
@@ -1047,17 +1049,23 @@ class BakeTests(test_adapter.UnwrapTests):
                  moved, [0, 0, 2]),
                 ("one that is not there", graph(f"/materials/12/{colour}"), (1, []), [0, 0, 0]),
                 ("any, by a number that comes later", graph(f"/materials/{{which}}/{colour}"),
-                 (3, ["a movement"]), [0, 1, 2]),
+                 (3, [click]), [0, 1, 2]),
                 ("a lamp that a click turns on", graph("/materials/1/emissiveFactor"), both, [0, 1, 0]),
-                ("any lamp", graph("/materials/{which}/emissiveFactor"), (3, ["a movement"]), [0, 1, 2])):
+                ("any lamp", graph("/materials/{which}/emissiveFactor"), (3, [click]), [0, 1, 2])):
             with self.subTest(name=name):
-                model = glb.Model(self.scene(*((self.LEFT, {"name": name, **dark}, {"TEXCOORD_0": self.SPOTS})
-                                               for name in ("red", "green", "blue")), **more))
+                model = glb.Model(self.scene(*three, **more))
                 after, *_ = self.written(model, bumps=png((128, 128, 255)), glow=png("yellow"), merge=True)
                 self.assertEqual(self.left, left)
                 self.assertEqual([mesh["primitives"][0]["material"] for mesh in after["meshes"]], used)
                 if "lamp" in name:      # under a black picture it would stay dark
                     self.assertEqual(self.rest(after["materials"][1]), {"normalTexture": {"index": 2}, **dark})
+        for name, holder in (("at a mesh", lambda mesh: mesh), ("at a part", lambda mesh: mesh["primitives"][0])):
+            with self.subTest(name=name):
+                model = glb.Model(self.scene(*three))
+                holder(model.json["meshes"][2]).update(component(f"/materials/1/{colour}"))
+                after, *_ = self.written(model, glow=png("yellow"), merge=True)
+                self.assertEqual(self.left, moved)
+                self.assertEqual([mesh["primitives"][0]["material"] for mesh in after["meshes"]], [0, 1, 0])
 
     def test_lines_and_points_keep_their_old_look_in_every_variant(self):
         import glb
@@ -1098,6 +1106,136 @@ class BakeTests(test_adapter.UnwrapTests):
                 self.assertEqual(other["pbrMetallicRoughness"],
                                  self.core(metallicRoughnessTexture={"index": 0, "texCoord": 1}, roughnessFactor=1 / 8)
                                  ["pbrMetallicRoughness"])
+
+    def one_mesh(self, *parts, change=None, **more):
+        """A file whose parts are all in one mesh: (material, other lists). change may then edit its description."""
+        import glb
+        triangles = ((np.add(self.LEFT, (n, 0, 0)), skin, {"TEXCOORD_0": self.SPOTS, **lists})
+                     for n, (skin, lists) in enumerate(parts))
+        with open(self.scene(*triangles, nodes=[{"mesh": 0}], **self.inside(png("red")), **more),
+                  encoding="utf-8") as f:
+            source = json.load(f)
+        source["meshes"] = [{"primitives": [part for mesh in source["meshes"] for part in mesh["primitives"]]}]
+        if change:
+            change(source, source["meshes"][0]["primitives"])
+        return lambda: glb.Model(self.save("one.gltf", json.dumps(source)))
+
+    def drawn(self, after, values):
+        """How many parts the meshes have, and what the corners of all their triangles say, in the order of the file."""
+        parts, rows = [part for mesh in after["meshes"] for part in mesh["primitives"]], {}
+        for part in parts:
+            if "mode" not in part:
+                order = values(part["indices"]).ravel()
+                for name, number in [("material", None), *part["attributes"].items()]:
+                    rows.setdefault(name, []).extend(
+                        values(number)[order].tolist() if number is not None else [part["material"]] * len(order))
+        return len(parts), rows
+
+    def test_parts_that_say_the_same_become_one(self):
+        import glb
+        red, blue = (self.core(baseColorFactor=[*colour, 1]) for colour in ((1, 0, 0), (0, 0, 1)))
+        lists = [{"NORMAL": [(0, n, 1)] * 3, "JOINTS_0": [(n, 0, 1, 0)] * 3, "WEIGHTS_0": [(1, n, 0, 0)] * 3}
+                 for n in range(3)]
+        model = self.one_mesh((red, lists[0]), (blue, lists[1]), (red, lists[2]))
+        more = {"bumps": png("green"), "tangents": [np.full((1, 3, 4), n) for n in range(3)]}
+        apart, values, _ = self.written(model(), **more)
+        _, want = self.drawn(apart, values)
+        after, values, _ = self.written(model(), merge=True, **more)
+        self.assertEqual(self.drawn(after, values), (1, {**want, "material": [0] * 9}))
+        self.assertEqual(self.left, (1, []))
+        [part] = after["meshes"][0]["primitives"]
+        places = after["accessors"][part["attributes"]["POSITION"]]
+        self.assertEqual((places["count"], places["min"], places["max"]), (9, [0, 0, 0], [3, 1, 0]))
+        for name, number in apart["meshes"][0]["primitives"][0]["attributes"].items():
+            one, all_three = (file["bufferViews"][file["accessors"][n]["bufferView"]]
+                              for file, n in ((apart, number), (after, part["attributes"][name])))
+            self.assertEqual((all_three["target"], all_three["byteStride"]), (one["target"], one["byteStride"]))
+        # the lists of the single parts are no longer in the file, only their numbers
+        self.assertEqual({n for n, one in enumerate(after["accessors"]) if "bufferView" in one},
+                         {*part["attributes"].values(), part["indices"]})
+        self.assertEqual(len(after["bufferViews"]), len(part["attributes"]) + 1 + len(after["images"]))
+
+    def test_joined_parts_count_in_four_bytes_when_they_have_to(self):
+        # no corner may have the number 65535 in two bytes, so 65,536 points are too many; mode 5 is a strip
+        for counts, mode, kind in (((65532, 3), 4, 5123), ((65532, 4), 5, 5125), ((3, 65538), 4, 5125)):
+            with self.subTest(counts=counts):
+                points = [np.arange(3.0 * count).reshape(-1, 3) + n for n, count in enumerate(counts)]
+                model = self.one_mesh(*(({}, {"POSITION": rows, "TEXCOORD_0": np.zeros((len(rows), 2))})
+                                        for rows in points), change=lambda _, parts: parts[1].update(mode=mode))()
+                want = np.concatenate([part.points[part.corners].reshape(-1, 3) for part in model.parts])
+                after, values, _ = self.written(model, [(0, 0)], merge=True)
+                [part] = after["meshes"][0]["primitives"]
+                places, corners = (after["accessors"][number]
+                                   for number in (part["attributes"]["POSITION"], part["indices"]))
+                self.assertEqual((places["count"], corners["componentType"]), (sum(counts), kind))
+                np.testing.assert_array_equal(
+                    values(part["attributes"]["POSITION"])[values(part["indices"]).ravel()], want)
+
+    def test_parts_that_differ_in_more_than_their_points_stay_apart(self):
+        def skins(*skins, **lists):
+            return [(skin, lists) for skin in skins]
+
+        def last(**more):       # says more of the last part
+            return lambda source, parts: parts[-1].update(more)
+
+        def told(which, *without, **more):      # says more or less of a list of the last part
+            def change(source, parts):
+                one = source["accessors"][parts[-1]["attributes"][which]]
+                one.update(more)
+                for key in without:
+                    del one[key]
+            return change
+
+        def shape(source, parts):
+            for part in parts:
+                part["targets"] = [{"POSITION": part["attributes"]["POSITION"]}]
+
+        def lines(source, parts):
+            parts.insert(1, {"attributes": dict(parts[0]["attributes"]), "mode": 1, "material": 0})
+
+        def two_meshes(source, parts):
+            source["meshes"] = [{"primitives": [part]} for part in parts]
+            source["nodes"] = [{"mesh": 0}, {"mesh": 1}]
+
+        def empty(source, parts):       # two parts of two corners, which make no triangle
+            where = source["accessors"][parts[0]["attributes"]["POSITION"]]["bufferView"]
+            source["accessors"].append({"bufferView": where, "componentType": 5123, "type": "SCALAR", "count": 2})
+            parts += [{**parts[0], "attributes": dict(parts[0]["attributes"]), "indices": len(source["accessors"]) - 1}
+                      for _ in range(2)]
+        plain, cut, sides = skins({}, {}), {"alphaMode": "MASK"}, {"doubleSided": True}
+        clear, glass = {"alphaMode": "BLEND"}, {"extensions": {"KHR_materials_transmission": {}}}
+        number, bones = {"_NUMBER": [1, 2, 3]}, {"JOINTS_0": [(0, 1, 2, 3)] * 3}
+        for name, count, parts, change, more in (
+                ("plain", 1, plain, None, {}), ("without materials", 1, skins(None, None), None, {}),
+                ("a null for solid", 1, skins({"alphaMode": None}, {}), None, {}),
+                ("a list with a name", 1, plain, told("POSITION", name="mine"), {}),
+                ("not normalized", 1, skins({}, {}, **bones), told("JOINTS_0", normalized=False), {}),
+                ("normalized", 2, skins({}, {}, **bones), told("JOINTS_0", normalized=True), {}),
+                ("floats and whole numbers", 2, skins({}, {}, **number), told("_NUMBER", componentType=5125), {}),
+                ("one number and two", 2, [({}, number), ({}, {"_NUMBER": self.SPOTS})], None, {}),
+                ("without limits", 2, skins({}, {}, **number), told("_NUMBER", "min", "max"), {}),
+                ("a list with notes", 2, skins({}, {}, **number), told("_NUMBER", extras={"a": 1}), {}),
+                ("a layout on one", 2, [({}, {"TEXCOORD_1": self.SPOTS}), ({}, {})], None, {}),
+                ("see-through", 2, skins(clear, clear), None, {}), ("cut out", 2, skins(cut, cut), None, {}),
+                ("glass", 2, skins(glass, glass), None, {}), ("two materials", 2, skins({}, sides), None, {}),
+                ("another part between", 3, skins({}, sides, {}), None, {}), ("lines between", 3, plain, lines, {}),
+                ("a shape key", 2, plain, shape, {}), ("notes", 2, plain, last(extras={"a": 1}), {}),
+                ("an extension", 2, plain, last(extensions={"KHR_thing": {}}), {}),
+                ("an extension of the mesh", 2, plain,
+                 lambda source, parts: source["meshes"][0].update(extensions={"KHR_thing": {}}), {}),
+                ("an extension nobody knows", 2, plain, None, {"extensionsUsed": ["ACME_thing"]}),
+                ("a graph that names a part", 2, plain, None,
+                 {"extensions": {"KHR_interactivity": {"path": "/meshes/0/primitives/1/material"}}}),
+                ("a graph that names a mesh", 1, plain, None,
+                 {"extensions": {"KHR_interactivity": {"path": "/meshes/0/weights/0"}}}),
+                ("two meshes", 2, plain, two_meshes, {}), ("parts that are not baked", 3, skins({}), empty, {})):
+            with self.subTest(name=name):
+                model = self.one_mesh(*parts, change=change, **more)
+                before, want = self.drawn(*self.written(model())[:2])
+                self.assertEqual(before, max(count, 2))         # never joined without merge
+                found, rows = self.drawn(*self.written(model(), merge=True)[:2])
+                del rows["material"], want["material"]
+                self.assertEqual((found, rows), (count, want))
 
     def test_a_bake_leaves_the_other_layouts_under_their_numbers(self):
         # A viewer may read a light map, or data of its own, from the second layout by its number: no material names it.
@@ -2181,6 +2319,12 @@ class BakeTests(test_adapter.UnwrapTests):
                 with self.subTest(name=name, more=more):
                     path = self.scene((plate(0), skin, lists), (plate(1), skin, moved), **self.inside(png("white")))
                     self.assertEqual(self.own(path)[0] is not None, kept)
+        # a place far beyond all pictures prints no warning with a path of this machine
+        lists = {"TEXCOORD_0": square, "TEXCOORD_1": square * 1e36}
+        path = self.scene((plate(0), pictures["colour"], lists), (plate(1), pictures["colour"], lists),
+                          **self.inside(png("white")))
+        with self.strict():
+            self.assertIsNotNone(self.own(path)[0])
 
     def test_a_pixel_is_shared_where_two_surfaces_lie_on_all_four_points_around_its_middle(self):
         adapter._load_blender()
@@ -2217,6 +2361,57 @@ class BakeTests(test_adapter.UnwrapTests):
                 self.assertEqual((times[63, 64], bake.around(whole, 128, bake.BESIDE).min()), (0, 1))
 
     @shaded
+    def test_counting_pixels_takes_no_more_time_than_it_has_to(self):
+        adapter._load_blender()
+        import bake
+        import unwrap
+        real, rng = unwrap._cover, np.random.default_rng(4)
+        # thin triangles, upright and lying down: the same pixels, but few rows to go through
+        sides = np.repeat([(0.01, 0.5), (0.5, 0.01)], 200, 0)[:, None]
+        thin = rng.random((400, 1, 2)) * 0.5 + rng.random((400, 3, 2)) * sides
+        want, rows = np.zeros((128, 128), int), []
+        for _, x, y in real(thin * 128 - 0.5):
+            np.add.at(want, (127 - y, x), 1)
+
+        def counted(spots):
+            rows.append(np.ptp(spots[:, :, 1], 1).sum())
+            return real(spots)
+        with mock.patch.object(unwrap, "_cover", counted):
+            np.testing.assert_array_equal(bake.covers(thin, 128), want)
+        self.assertLess(sum(rows), 400 * 0.01 * 128)
+        # of a clean layout one of the four points is enough, and a thousand triangles tell that a pass meets it
+        plane = self.cells(60, 10, 100)
+        with mock.patch.object(bake, "covers", wraps=bake.covers) as asked:
+            self.assertEqual(bake.shared_pixels(plane, 128), 0)
+            self.assertEqual(asked.call_count, 1)
+            self.assertTrue(bake.meets(plane, 128, bake.picture_looks(4)))
+            self.assertEqual([len(call.args[0]) for call in asked.call_args_list[1:]], [1000] * 4)
+        # but all are asked before it says that no pass meets anything: here only the last one is met
+        whole = self.cells(1, 0, 128)
+        between = np.tile(whole * (0.05 / 128, 0.8) + (64.475 / 128, 0.1), (600, 1, 1))
+        small = np.array([[(2, 1.9), (3.4, 2.2), (2.2, 3.4)]]) / 128
+        self.assertFalse(bake.meets(between, 128, bake.picture_looks(4)))
+        self.assertTrue(bake.meets(np.concatenate((between, small)), 128, bake.picture_looks(4)))
+        # and the largest is among the first, wherever it stands in the file
+        for spots, count in ((np.concatenate((between, whole)), 502), (np.concatenate((whole, between)), 1000)):
+            with mock.patch.object(bake, "covers", wraps=bake.covers) as asked:
+                self.assertTrue(bake.meets(spots, 128, bake.picture_looks(4)))
+            self.assertEqual([len(call.args[0]) for call in asked.call_args_list], [count] * 4)
+        # what is shared is counted once, for the number in the reply and for the looks
+        path = self.scene(self.sheet(plane), self.sheet(plane, 1, self.core(roughnessFactor=0.2)))
+        with mock.patch.object(bake, "covers", wraps=bake.covers) as asked:
+            self.assertRegex(self.own(path)[1], "look different there$")
+        self.assertEqual(asked.call_count, 4 + 4)
+
+    def test_a_line_over_two_surfaces_makes_no_pixel_shared(self):
+        # the strip lies on one of the four points of each pixel in its column, so it shares none of them with the sheet
+        whole = self.cells(1, 0, 128)
+        strip = self.sheet(whole * (0.06 / 128, 1) + (64.2 / 128, 0), 1, self.core(roughnessFactor=0.2))
+        line = ([self.LINE], {}, {"TEXCOORD_0": np.reshape(whole[:1], (-1, 2))})
+        flat, shared = self.own(self.scene(self.sheet(whole), strip, line))
+        self.assertIsNotNone(flat, shared)
+        self.assertGreater(shared, 8000)
+
     def test_a_plane_in_even_cells_is_drawn_on_its_own_layout(self):
         # each cell is one pixel, so every middle lies on a side between two triangles, where nobody counts it
         plane = self.cells(128, 0, 128)
@@ -2318,6 +2513,11 @@ class BakeTests(test_adapter.UnwrapTests):
         twice = self.core(metallicRoughnessTexture=numbers["twice"])
         cases = {"no picture": (({},), (1, 1, 1)),
                  "a turned picture": ((self.core(baseColorTexture=turned(rotation=0.1)),), (4, 4, 1)),
+                 "a moved picture": ((self.core(baseColorTexture=turned(offset=[0, 0.5])),), (4, 4, 1)),
+                 "a scaled picture": ((self.core(baseColorTexture=turned(scale=[2, 1])),), (4, 4, 1)),
+                 "a move that says nothing": ((self.core(baseColorTexture=turned()),), (1, 1, 1)),
+                 "a move to the same place": ((self.core(baseColorTexture=turned(
+                     offset=[0.0, 0], rotation=0.0, scale=[1, 1.0], texCoord=0)),), (1, 1, 1)),
                  "a picture on another layout": (({"occlusionTexture": {"index": 0, "texCoord": 1}},), (1, 1, 4)),
                  "a picture without its layout": (({"occlusionTexture": {"index": 2, "texCoord": 5}},), (1, 1, 1)),
                  "a picture that is not there": ((self.core(baseColorTexture={"index": None}),), (1, 1, 1)),
@@ -2392,6 +2592,35 @@ class BakeTests(test_adapter.UnwrapTests):
                 drawn, spots = bake.without_lines(model, shape, bake.own_layout(model, shape, 128, keep=True)[0])
                 found = bake.crossed(model, drawn, spots, 128, bake.picture_looks(4))
                 self.assertEqual(None if found is None else (found.sum(), found[:64, 64].sum()), want)
+        # only surfaces near another look are gone through, and nothing is missed for that
+        rng = np.random.default_rng(4)
+        parts = [self.sheet(rng.random((80, 1, 2)) * 0.9 + rng.random((80, 3, 2)) * 0.08, n, skin)
+                 for n, skin in enumerate((dull, rough, clear[0]))]
+        parts.append(self.sheet(self.cells(20, 0, 20), 3, rough))
+        model = glb.Model(self.scene(*parts))
+        shape = unwrap.Shape(model.parts)
+        flat = bake.own_layout(model, shape, 129, keep=True)[0]
+        kinds = np.repeat([1, 2, 3, 2], [len(part.corners) for part in model.parts])
+        looks, want = bake.picture_looks(4), [np.zeros((129, 129), bool) for _ in range(4)]
+        for look in looks:
+            for kind in (1, 2, 3):
+                want[kind] |= bake.covers(flat[kinds == kind] + np.divide(look.move, 129), 129) > 0
+        np.testing.assert_array_equal(bake.crossed(model, shape.whole, flat, 129, looks), np.sum(want, 0) > 1)
+        parts = [self.sheet(spots, 0, skin) for spots, skin in (
+            (self.cells(20, 0, 30), dull), (self.cells(20, 66, 90), dull), (self.cells(1, 89.5, 94), rough))]
+        model = glb.Model(self.scene(*parts))
+        flat = bake.own_layout(model, unwrap.Shape(model.parts), 128, keep=True)[0]
+        with mock.patch.object(bake, "_cover", wraps=bake._cover) as asked:
+            self.assertIsNotNone(bake.crossed(model, np.ones(1602, bool), flat, 128, looks))
+        self.assertEqual([len(call.args[0]) for call in asked.call_args_list], [802] * 16)
+        # the blocks of 32 pixels that the box around each triangle touches, one by one
+        spots, kinds = rng.random((24, 1, 2)) * 210 + rng.random((24, 3, 2)) * 40, rng.integers(0, 3, 24)
+        ends = np.concatenate((spots.min(1) // 32, spots.max(1) // 32 + 1), 1).astype(int).tolist()
+        blocks = [{(x, y) for x in range(a, c) for y in range(b, d)} for a, b, c, d in ends]
+        want = [any(own & other for other, kind in zip(blocks, kinds) if kind != mine)
+                for own, mine in zip(blocks, kinds)]
+        self.assertEqual(bake._near_others(spots, kinds, 257).tolist(), want)
+        self.assertGreater(min(sum(want), 24 - sum(want)), 4)
         # nobody asks where all maps are of one value, or take all passes as it is
         skins = [self.core(baseColorTexture={"index": 0}, baseColorFactor=[tint, 1, 1, 1]) for tint in (0.5, 1)]
         path = self.scene(self.sheet(left, 0, skins[0]), self.sheet(right, 0, skins[1]),
@@ -2693,16 +2922,16 @@ class BakeTests(test_adapter.UnwrapTests):
         spots = np.reshape(plate(0), (-1, 3))[:, [0, 2]]
         turn = {"KHR_texture_transform": {"texCoord": 1, "offset": [0.5, 0]}}
         info = {"index": 0, "texCoord": 0, "extensions": turn}
-        material = {"emissiveTexture": info, "normalTexture": info}
-        path = self.scene((plate(0), material, {"TEXCOORD_0": spots, "TEXCOORD_1": spots * 0.5}),
+        coat = {"KHR_materials_clearcoat": {"clearcoatTexture": info, "clearcoatRoughnessTexture": info}}
+        path = self.scene((plate(0), {"extensions": coat}, {"TEXCOORD_0": spots, "TEXCOORD_1": spots * 0.5}),
                           **self.inside(png("white")), extensionsUsed=["KHR_texture_transform"])
         for layout, outside in (("new", 1), ("keep", 0)):       # a kept first layout stays, so the file still fits it
             with self.subTest(layout=layout):
                 model, values = read_glb(self.bake(path, layout=layout)["mesh"]["path"])
                 part = model["meshes"][0]["primitives"][0]
-                look = model["materials"][part["material"]]
-                for name in material:
-                    self.assertEqual(look[name], {**info, "texCoord": outside}, name)
+                [look] = model["materials"][part["material"]]["extensions"].values()
+                self.assertEqual(look, dict.fromkeys(look, {**info, "texCoord": outside}))
+                self.assertEqual(len(look), 2)
                 order = values(part["indices"]).ravel()
                 np.testing.assert_allclose(values(part["attributes"]["TEXCOORD_1"])[order], spots * 0.5, atol=1e-6)
 
@@ -3073,20 +3302,22 @@ class BakeTests(test_adapter.UnwrapTests):
                     self.assertEqual(len(rows), len(values(part["attributes"]["POSITION"])))
                 self.numbers_start_at_zero(result)
 
-    def test_a_bake_carries_a_shape_keys_layout_to_where_a_bump_moves_it(self):
-        # The old first layout is kept by a bump; under a new layout it moves, and its movement moves with it.
+    def test_a_bake_carries_a_shape_keys_layout_to_where_a_clear_coat_moves_it(self):
+        # The old first layout is kept by a clear coat; under a new layout it moves, and its movement moves with it.
         first, moved = [(0, 0), (1, 0), (0, 1)], [(0.1, 0.1), (0.2, 0.1), (0.1, 0.2)]
         lists = {"P": self.packed(self.LEFT), "U": self.packed(first), "MU": self.packed(moved),
                  "O": self.packed([0, 1, 2], "<u2")}
         primitive = {"attributes": {"POSITION": "P", "TEXCOORD_0": "U"}, "indices": "O", "material": 0,
                      "targets": [{"TEXCOORD_0": list(lists).index("MU")}]}
-        path = self.assemble("bump.gltf", lists, [primitive], materials=[{"normalTexture": {"index": 0}}],
+        coat = {"KHR_materials_clearcoat": {"clearcoatTexture": {"index": 0}}}
+        path = self.assemble("coat.gltf", lists, [primitive], materials=[{"extensions": coat}],
                              **self.inside(png("red")))
         result = self.bake(path, layout="new")
         self.assertEqual(result["mesh"]["props"]["layout"], "new")
         model, values = read_glb(result["mesh"]["path"])
         part = model["meshes"][0]["primitives"][0]
-        where = model["materials"][part["material"]]["normalTexture"]["texCoord"]
+        [look] = model["materials"][part["material"]]["extensions"].values()
+        where = look["clearcoatTexture"]["texCoord"]
         [shape_key], order = part["targets"], values(part["indices"]).ravel()
         self.assertEqual(sorted(shape_key), [f"TEXCOORD_{where}"])  # only the moved first layout, under its number
         np.testing.assert_allclose(values(shape_key[f"TEXCOORD_{where}"])[order], moved, atol=1e-6)
@@ -4069,7 +4300,7 @@ class BakeTests(test_adapter.UnwrapTests):
         adapter._load_blender()
         import bake
         square, one = np.reshape(plate(0), (-1, 3))[:, [0, 2]], {"index": 0}
-        turned = {**one, "extensions": {"KHR_texture_transform": {"offset": [0, 0]}}}
+        turned = {**one, "extensions": {"KHR_texture_transform": {"offset": [0.25, 0]}}}
 
         def scene(*parts):
             """For each part its places in the layout and what its glow says of the picture."""
@@ -4136,7 +4367,7 @@ class BakeTests(test_adapter.UnwrapTests):
                 model = glb.Model(self.scene((self.LEFT, None), (self.LEFT, None), nodes=nodes, **more))
                 self.assertEqual(bake.poses(model), ({1} if mirrored else set(), {1} if stretched else set()))
 
-    def bumpy(self, path, layout="new", size=128):
+    def bumpy(self, path, layout="new", size=128, every=False):
         """A model just before its maps are drawn, and what relief says of its tangents."""
         adapter._load_blender()
         import bake
@@ -4150,7 +4381,7 @@ class BakeTests(test_adapter.UnwrapTests):
         drawn, flat = bake.without_lines(model, shape, flat)
         thing, order, meshes, turns = bake.stage(model, drawn, flat)
         bake.dress(meshes, order, model, drawn, self.tmp, 0, 1, stays)
-        tangents = bake.relief(thing, order, model, drawn, places, turns, layout == "keep", stays)
+        tangents = bake.relief(thing, order, model, drawn, places, turns, layout == "keep", stays, every)
         return SimpleNamespace(model=model, thing=thing, places=places, tangents=tangents)
 
     def test_a_tilted_plate_gives_exact_bytes_on_every_layout(self):
@@ -4270,22 +4501,26 @@ class BakeTests(test_adapter.UnwrapTests):
         up, bent, other = {"NORMAL": [(0, 1, 0)] * 6}, {"normalTexture": {"index": 0}}, {"index": 0, "texCoord": 1}
         coat = {**bent, "extensions": {"KHR_materials_clearcoat": {"clearcoatNormalTexture": {"index": 0}}}}
         parts, mirror = [], {"scale": [-1, 1, 1]}
-        cases = (("no bumps", {}, up, {}, None, None), ("bumps that stay", coat, up, {}, None, None),
-                 ("no layout for them", {"normalTexture": {"index": 0, "texCoord": 5}}, up, {}, None, None),
+        # what becomes of them on a kept layout, on a new one, and where parts without bumps get the map as well
+        cases = (("no bumps", {}, up, {}, None, None, "rows"), ("bumps that stay", coat, up, {}, None, None),
+                 ("no layout for them", {"normalTexture": {"index": 0, "texCoord": 5}}, up, {}, None, None, "rows"),
+                 ("no bumps and no normals", {}, {}, {}, None, None, False),
+                 ("no bumps and a mirrored copy", {}, up, mirror, None, None, False),
                  ("no normals", bent, {}, {}, False, False), ("on the first layout", bent, up, {}, None, "rows"),
                  ("the same with a mirrored copy", bent, up, mirror, None, False),
                  ("another layout with a mirrored copy", {"normalTexture": other}, up, mirror, False, False),
                  ("another layout", {"normalTexture": other}, up, {}, "rows", "rows"))
         for n, (_, skin, lists, *_) in enumerate(cases):
-            first = (square * 0.8 + 0.1 + np.divmod(n, 3)[::-1]) / 3
+            first = (square * 0.8 + 0.1 + np.divmod(n, 4)[::-1]) / 4
             parts.append((plate(0), skin, {"TEXCOORD_0": first, "TEXCOORD_1": first[:, ::-1], **lists}))
         nodes = [{"mesh": n, **node} for n, case in enumerate(cases) for node in ({}, case[3])]
         path = self.scene(*parts, nodes=nodes, **self.inside(png((128, 128, 255))))
-        for way, layout in ((4, "keep"), (5, "new")):
-            made = self.bumpy(path, layout)
+        for way, layout, every in ((4, "keep", False), (5, "new", False), (4, "keep", True), (5, "new", True)):
+            made = self.bumpy(path, layout, every=every)
+            wanted = [case[6 if every and case[6:] else way] for case in cases]
             for part, places, found, (name, *_), want in zip(made.model.parts, made.places, made.tangents, cases,
-                                                             [case[way] for case in cases]):
-                with self.subTest(layout=layout, name=name):
+                                                             wanted):
+                with self.subTest(layout=layout, every=every, name=name):
                     if want != "rows":
                         self.assertIs(found, want)
                         continue
@@ -4307,6 +4542,9 @@ class BakeTests(test_adapter.UnwrapTests):
                  "a broken transform": ({**one, "extensions": {"KHR_texture_transform": {"scale": "a"}}}, spots, {},
                                         sound),
                  "a place that is no number": ({**one, "texCoord": 1}, broken, {}, sound),
+                 "a place too far out": ({**one, "texCoord": 1}, {**spots, "TEXCOORD_1": square + 1e30}, {}, sound),
+                 "moved too far out": ({**one, "extensions": {"KHR_texture_transform": {"scale": [1e200, 1]}}}, spots,
+                                       {}, sound),
                  "a picture that was cut": (one, spots, {}, sound[:40])}
         for name, (info, lists, more, content) in cases.items():
             skin = {**more, "normalTexture": info}
@@ -4330,12 +4568,60 @@ class BakeTests(test_adapter.UnwrapTests):
         self.assertIsNone(self.tells_apart(bent(), bent(scale=1)))
         self.assertIsNone(self.tells_apart({}, bent(texCoord=5, scale=0.5)))
 
+    def test_bumps_that_lie_differently_on_one_place_look_different(self):
+        adapter._load_blender()
+        import bake
+        square, flat = np.reshape(plate(0), (-1, 3))[:, [0, 2]], np.array(plate(0))
+        slanted, quarter = ({"extensions": {"KHR_texture_transform": {"rotation": turn}}}
+                            for turn in (np.pi / 4, np.pi / 2))
+        ahead, aside = ({"TANGENT": np.tile(way, (6, 1))} for way in ((1, 0, 0, 1), (0, 0, 1, 1)))
+        turned, second = {"TANGENT": ahead["TANGENT"] * (1, 1, 1, -1)}, {"texCoord": 1}
+        steep = flat @ [[1, 1, 0], [0, 1, 0], [0, 0, 1]]
+        # the other half of a mirrored model: each triangle goes round the other way, and so does its place
+        half, back = (flat * (-1, 1, 1))[:, ::-1], {"TEXCOORD_0": square.reshape(2, 3, 2)[:, ::-1].reshape(-1, 2)}
+        plain, hidden = (flat, {}, {}), [{"nodes": [0]}, {"nodes": [1]}]
+
+        def wide(times, **more):
+            return flat, {}, {"scale": [times, 1, 1], **more}
+        # Two plates on one place of the layout and of the picture: how both read it, the points, lists and node of
+        # each, and whether the picture leads to the same numbers in the map.
+        for name, info, one, other, same in (
+                ("one is wider", slanted, plain, (flat * (4, 1, 1), {}, {}), False),
+                ("its node makes it wider", slanted, plain, wide(4), False),
+                ("half as wide again", slanted, plain, wide(1.5), False),
+                ("hardly wider", slanted, plain, wide(1.1), True),
+                ("its node would, but bones hold it", slanted, plain, wide(4, skin=0), True),
+                ("one is wider and not shown", slanted, plain, wide(4, name="hidden"), False),
+                ("both are as wide", slanted, (steep, {}, {"scale": [4, 1, 1]}), (steep * (4, 1, 1), {}, {}), True),
+                ("one is wider, a quarter turn", quarter, plain, wide(4), True),
+                ("a mirrored node", slanted, plain, (flat, {}, {"scale": [-1, 1, 1]}), True),
+                ("mirrored halves", slanted, plain, (half, back, {}), True),
+                ("other tangents", second, (flat, ahead, {}), (flat, aside, {}), False),
+                ("tangents of the other sign", second, (flat, ahead, {}), (flat, turned, {}), False),
+                ("the same tangents", second, (flat, aside, {}), (flat, aside, {}), True),
+                ("the same places on two layouts", ({}, second), plain, (flat, {"TEXCOORD_1": square}, {}), True),
+                ("other tangents where the picture lies as it is", {}, (flat, ahead, {}), (flat, aside, {}), True)):
+            parts, nodes = [], []
+            for n, (points, lists, node) in enumerate((one, other)):
+                up = np.cross(points[0, 1] - points[0, 0], points[0, 2] - points[0, 0])
+                own = info[n] if isinstance(info, tuple) else info
+                parts.append((points, {"normalTexture": {"index": 0, **own}}, {
+                    "TEXCOORD_0": square, "TEXCOORD_1": square[:, ::-1], "NORMAL": [one_long(up)] * 6, **lists}))
+                nodes.append({"mesh": n, **node})
+            path = self.scene(*parts, nodes=nodes, skins=[{"joints": [0]}], **self.inside(png((128, 128, 255))),
+                              scenes=hidden if "hidden" in str(nodes) else None)
+            with self.subTest(name=name), mock.patch.object(bake, "frames", wraps=bake.frames) as made:
+                kept, found = self.own(path)
+                self.assertEqual(kept is not None, same, found)
+                if not info:        # nobody asks for them, since they take seconds on a large model
+                    made.assert_not_called()
+
     def test_bumps_that_stay_are_another_look_than_those_that_are_drawn(self):
         adapter._load_blender()
         import bake
         square, bent = np.reshape(plate(0), (-1, 3))[:, [0, 2]], {"normalTexture": {"index": 0}}
         coat = {"extensions": {"KHR_materials_clearcoat": {"clearcoatNormalTexture": {"index": 0}}}}
-        turned = {"index": 0, "extensions": {"KHR_texture_transform": {"offset": [0, 0]}}}
+        turned = {"index": 0, "extensions": {"KHR_texture_transform": {"offset": [0.25, 0]}}}
 
         def scene(*parts):
             return self.scene(*((plate(n), skin, {"TEXCOORD_0": spots}) for n, (spots, skin) in enumerate(parts)),
@@ -4654,12 +4940,12 @@ class BakeTests(test_adapter.UnwrapTests):
         path, opens = self.save("sky.obj", text), AssertionError("opened first")
         tga, jpeg = (self.saved(kind, (4, 4)).getvalue() for kind in ("TGA", "JPEG"))
         for name, content in (("sky.mov", tga + bytes(200)), ("sky.ts", jpeg + b"\x47" + bytes(187)),
-                              ("sound.mov", png("red")), ("gone.mov", None)):
+                              ("sound.mov", png("red")), ("gone.mov", None), ("gone\x07again.mov", None)):
             self.save("sky.mtl", f"newmtl a\nKd 1 1 1\nmap_Kd {name}\n")
             if content:
                 self.save(name, content)
             code, said = (("picture.unreadable", f"size of {name} could not be read") if content else
-                          ("model.missing-files", f"missing or damaged: {name}"))
+                          ("model.missing-files", "missing or damaged: " + name.replace("\x07", " ")))
             with self.subTest(name=name), mock.patch.object(adapter, "_check_pictures", side_effect=opens):
                 self.refused(path, code, said)
         self.save("sky.mtl", "newmtl a\nKd 1 1 1\nmap_Kd one.png\nmap_Bump two.png\n")
@@ -5418,8 +5704,8 @@ class BakeTests(test_adapter.UnwrapTests):
             return bake.stays(model, bake.check_pictures(model))[0]
         coated = {"extensions": {coat: {"clearcoatNormalTexture": one}}}
         metal = {"extensions": {brushed: {"anisotropyStrength": 0.5}}}
-        reasons = ["its clear coat has bumps of its own", "it is brushed metal, which follows the old directions",
-                   "another look of it has bumps", "its bump picture cannot be opened here",
+        reasons = ["a clear coat of it has bumps of its own", "it is brushed metal, which follows the old directions",
+                   "another look of it has bumps", "its bump picture cannot be read here",
                    "a movement changes its bumps"]
         self.assertEqual(why([{**bumps, **coated}, {**bumps, **metal}, bumps, shut, bumps, bumps],
                              (0,), (1,), (2, 5), (3,), (4,), (5,), moves=["/materials/4/normalTexture/scale"]),
@@ -5447,7 +5733,7 @@ class BakeTests(test_adapter.UnwrapTests):
         wrong = picture[:45] + bytes([picture[45] ^ 255]) + picture[46:]
         packed = {"textures": [{"extensions": {"KHR_texture_basisu": {"source": 0}}}],
                   "extensionsUsed": ["KHR_texture_basisu"]}
-        reasons = [{0: f"its {name} picture cannot be opened here"} for name in ("bump", "glow")]
+        reasons = [{0: f"its {name} picture cannot be read here"} for name in ("bump", "glow")]
         for name, lists, most in (
                 ("broken bytes", broken, held), ("too large", sound, 399),
                 # the head of these says a sound size
@@ -5514,6 +5800,9 @@ class BakeTests(test_adapter.UnwrapTests):
                 ("a number too large for any program", [(turned([10 ** 400, 1]), lists, {})], sound, [0], False),
                 ("a place that is no number", [(second, broken(np.nan), {})], sound, [0], True),
                 ("an endless place", [(second, broken(np.inf), {})], sound, [0], False),
+                ("a place too far out", [(second, broken(2 ** 18), {})], sound, [0], True),
+                ("a place too far to the left", [(second, broken(-2 ** 18), {})], sound, [0], False),
+                ("a place that is still near enough", [(second, broken(2 ** 18 - 1), {})], sound, [], False),
                 ("broken in the second material", [(one, lists, {}), (unread, lists, {})], sound, [1], True),
                 ("broken in the first material", [(unread, lists, {}), (one, lists, {})], sound, [0], True),
                 ("a bad picture that one leaves out", [(second, lists, {}), (one, lists, {})], sound[:40], [1], False)):
@@ -5523,7 +5812,7 @@ class BakeTests(test_adapter.UnwrapTests):
                 model = glb.Model(scene)
                 found = bake.stays(model, bake.check_pictures(model))
                 for what, reasons in zip(("bump", "glow"), found):
-                    self.assertEqual(reasons, dict.fromkeys(stay, f"its {what} picture cannot be opened here"))
+                    self.assertEqual(reasons, dict.fromkeys(stay, f"its {what} picture cannot be read here"))
                 if baked:
                     self.bake(scene, layout="keep")
                     if unread in [info for info, *_ in parts]:      # the writer reads it for a new layout
@@ -5538,7 +5827,7 @@ class BakeTests(test_adapter.UnwrapTests):
             doc["meshes"][1]["primitives"][0]["material"] = 0
             model = glb.Model(self.save("parts.gltf", json.dumps(doc)))
             self.assertEqual(bake.stays(model, bake.check_pictures(model)),
-                             ({0: "its bump picture cannot be opened here"}, {}))
+                             ({0: "its bump picture cannot be read here"}, {}))
 
     def test_a_scrolling_glow_stays_and_a_pulsing_one_does_not(self):
         adapter._load_blender()
@@ -5623,6 +5912,10 @@ class BakeTests(test_adapter.UnwrapTests):
 
     def test_a_bake_leaves_everything_else_as_it_was(self):
         path, before = self.rich()
+        # bumps and glow go into the maps, but the picture of a clear coat stays on its layout
+        coat = {"KHR_materials_clearcoat": {"clearcoatTexture": before["materials"][0].pop("normalTexture")}}
+        before["materials"][0]["extensions"] = coat
+        path = self.save("coat.gltf", json.dumps(before))
         result = self.bake(path)
         after, values = read_glb(result["mesh"]["path"])
         for key in ("scene", "scenes", "nodes", "skins", "cameras", "animations", "extras"):
@@ -5645,9 +5938,10 @@ class BakeTests(test_adapter.UnwrapTests):
         for key in ("name", "extras"):
             self.assertEqual(after["materials"][body["material"]][key], before["materials"][0][key], key)
         import glb
-        bumps = after["materials"][body["material"]]["normalTexture"]
-        self.assertEqual(bumps["texCoord"], 1)
-        self.assertEqual(glb.Model(result["mesh"]["path"]).picture(bumps["index"])[0], png((128, 128, 255)))
+        [look] = after["materials"][body["material"]]["extensions"].values()
+        self.assertEqual(look["clearcoatTexture"]["texCoord"], 1)
+        picture = glb.Model(result["mesh"]["path"]).picture(look["clearcoatTexture"]["index"])[0]
+        self.assertEqual(picture, png((128, 128, 255)))
         self.assertEqual(after["materials"][wires["material"]]["pbrMetallicRoughness"]["roughnessFactor"], 0.25)
         with open(path, encoding="utf-8") as f:
             model = json.load(f)
@@ -5682,6 +5976,426 @@ class BakeTests(test_adapter.UnwrapTests):
             path = self.bake(self.scene((plate(0), {})))["maps"]["path"]
         with zipfile.ZipFile(path) as archive:
             self.assertEqual([entry.create_system for entry in archive.infolist()], [3] * 6)
+
+    def stored(self, light):
+        """The colour of 0 to 255 that stands for this much light."""
+        return 255 * np.where(light <= 0.0031308, light * 12.92, 1.055 * np.maximum(light, 0) ** (1 / 2.4) - 0.055)
+
+    def viewed(self, path, own, shares, turn=np.eye(3)):
+        """What a viewer shows at places of a model that has one layout, read from its file alone.
+
+        own counts the triangles of all parts, shares says how near each place is to their corners, and turn is the 3 by
+        3 of the node. Returns where the places are, in steps of 255 the colour, the roughness, the metallic and a
+        quarter of the glow, and where the bumps point."""
+        import bake
+        import glb
+        model, start = glb.Model(path), 0
+        point, step, way = np.zeros((len(own), 3)), np.zeros((len(own), 8)), np.zeros((len(own), 3))
+        pictures = [np.array(Image.open(io.BytesIO(model.picture(number)[0])).convert("RGB"))
+                    for number in range(len(model.json["textures"]))]
+        for part in model.parts:
+            here = (own >= start) & (own < start + len(part.corners))
+            each, near = own[here] - start, shares[here]
+            start += len(part.corners)
+            lists = {name: model.values(number)[part.own][part.corners]
+                     for name, number in part.primitive["attributes"].items()}
+            skin = model.json["materials"][part.primitive["material"]]
+            core = skin.get("pbrMetallicRoughness", {})
+            spots = (lists["TEXCOORD_0"][each] * near[:, :, None]).sum(1)
+
+            def seen(holder, name, read=lambda picture: picture):
+                info = holder.get(name)
+                return 1 if info is None else looked_up(read(pictures[info["index"]]), spots)
+
+            def lit(picture):       # a viewer mixes the light and not the steps
+                return self.light(picture) * 255
+            tint = (lists["COLOR_0"][each, :, :3] * near[:, :, None]).sum(1) if "COLOR_0" in lists else 1
+            colour = core.get("baseColorFactor", [1, 1, 1, 1])[:3] * seen(core, "baseColorTexture", lit) * tint
+            shine = seen(core, "metallicRoughnessTexture") * np.ones((len(each), 3))
+            power = skin.get("extensions", {}).get(self.LAMP, {}).get("emissiveStrength", 1)
+            glow = np.array(skin.get("emissiveFactor", [0, 0, 0])) * power * seen(skin, "emissiveTexture", lit)
+            point[here] = (lists["POSITION"][each] * near[:, :, None]).sum(1)
+            step[here] = np.c_[self.stored(colour * np.ones((len(each), 3))),
+                               shine[:, 1] * core.get("roughnessFactor", 1) * 255,
+                               shine[:, 2] * core.get("metallicFactor", 1) * 255,
+                               self.stored(glow * np.ones((len(each), 3)) / 4)]
+            normals, high = lists["NORMAL"], skin.get("normalTexture", {}).get("scale", 1)
+            frame = (bake.frames(lists["POSITION"], normals, lists["TEXCOORD_0"] * (1, -1) + (0, 1))
+                     if "TANGENT" not in lists else (lists["TANGENT"][:, :, :3], lists["TANGENT"][:, :, 3]))
+            numbers = (0.5, 0.5, 1) * np.ones((len(each), 3))
+            if "normalTexture" in skin:
+                numbers = (seen(skin, "normalTexture") - 0.5) * (high, high, 1) + 0.5
+            way[here] = leaning(numbers, near, normals[each], *(rows[each] for rows in frame), turn)
+        return SimpleNamespace(point=point, step=step, way=way)
+
+    def letter(self, *nodes):
+        """A box that shows an F on each side, in its colour, roughness, metallic, bumps and glow. The letter looks
+        different turned or mirrored.
+
+        Returns its file, 200 places away from the edges of the letter, as viewed takes them, and the steps there."""
+        area = np.zeros((64, 64), int)          # 1 for the letter, and 2 more in the lower half
+        area[8:56, 16:28] = area[8:20, 16:50] = area[28:40, 16:42] = 1
+        area[32:] += 2
+        colour, shine, glow, bumps = (np.array(rows, np.uint8) for rows in (
+            [(200, 40, 60), (30, 180, 90), (240, 220, 20), (10, 60, 160)],
+            [(0, 60, 200), (0, 220, 30), (0, 130, 120), (0, 20, 250)],
+            [(0, 0, 0), (255, 200, 0), (40, 90, 250), (120, 0, 30)],
+            [coded(0.5, 0, 0.8), coded(-0.3, 0.4, 0.8), coded(0, -0.6, 0.8), coded(0.1, 0.1, 1)]))
+        lists = {"images": [], "textures": [{"source": number} for number in range(4)]}
+        for rows in (colour, shine, glow, bumps):
+            data = io.BytesIO()
+            Image.fromarray(rows[area]).save(data, "PNG")
+            lists["images"] += self.inside(data.getvalue())["images"]
+        skin = {**self.core(baseColorTexture={"index": 0}, metallicRoughnessTexture={"index": 1}),
+                "emissiveTexture": {"index": 2}, "emissiveFactor": [1, 1, 1], "normalTexture": {"index": 3}}
+        points = np.array(crate((0, 0, 0), (1, 1, 1)))
+        normals = one_long(np.cross(points[:, 1] - points[:, 0], points[:, 2] - points[:, 0]))
+        spots = np.tile([(0, 0), (1, 0), (1, 1), (0, 0), (1, 1), (0, 1)], (6, 1))
+        path = self.scene((points, skin, {"NORMAL": np.repeat(normals, 3, 0), "TEXCOORD_0": spots}), name="letter.gltf",
+                          nodes=[{"mesh": 0, **node} for node in nodes], **lists)
+        rng = np.random.default_rng(0)
+        own, shares = rng.integers(0, 12, 4000), rng.dirichlet((1, 1, 1), 4000)
+        column, row = ((spots.reshape(-1, 3, 2)[own] * shares[:, :, None]).sum(1) * 64).astype(int).T
+        around = np.lib.stride_tricks.sliding_window_view(np.pad(area, 5, constant_values=9), (11, 11))[row, column]
+        calm = np.flatnonzero(np.ptp(around, (1, 2)) == 0)[:200]
+        here = area[row[calm], column[calm]]
+        self.assertEqual((len(calm), sorted(set(here))), (200, [0, 1, 2, 3]))
+        steps = np.c_[colour[here], shine[here][:, 1:], self.stored(self.light(glow[here]) / 4)]
+        return path, own[calm], shares[calm], steps
+
+    def test_the_zip_always_has_six_maps_and_the_model_only_its_own(self):
+        names = [f"{name}.png" for name in ("base_color", "occlusion", "roughness", "metallic", "normal", "emissive")]
+        up = {"NORMAL": [(0, 1, 0)] * 6}
+        plain = self.scene((plate(0), self.core(baseColorFactor=[1, 0, 0, 1]), up), name="plain.gltf")
+        for path, pictures in ((plain, 2), (self.letter({})[0], 4)):
+            with self.subTest(pictures=pictures):
+                results = [self.bake(path, layout="new", materials="merge") for _ in range(2)]
+                for name in ("mesh", "maps"):
+                    one, two = (open(result[name]["path"], "rb") for result in results)
+                    with one, two:
+                        self.assertEqual(one.read(), two.read())
+                with zipfile.ZipFile(results[0]["maps"]["path"]) as archive:
+                    self.assertEqual(archive.namelist(), names)
+                model, values = read_glb(results[0]["mesh"]["path"])
+                [skin], [part] = model["materials"], model["meshes"][0]["primitives"]
+                self.assertEqual([len(model["images"]), "normalTexture" in skin, "emissiveTexture" in skin,
+                                  "TANGENT" in part["attributes"]], [pictures] + [pictures == 4] * 3)
+                maps = self.maps(results[0])
+                if pictures == 2:
+                    self.assertEqual(np.unique(maps["normal"].reshape(-1, 3), axis=0).tolist(), [[128, 128, 255]])
+                    self.assertEqual(maps["emissive"].max(), 0)
+                    continue
+                ways, facing = (values(part["attributes"][name]) for name in ("TANGENT", "NORMAL"))
+                np.testing.assert_allclose(np.linalg.norm(ways[:, :3], axis=1), 1, atol=1e-3)
+                np.testing.assert_allclose((ways[:, :3] * facing).sum(1), 0, atol=1e-3)
+                np.testing.assert_array_equal(abs(ways[:, 3]), 1)
+
+    def test_the_model_gets_a_new_picture_only_where_it_shows_something(self):
+        import glb
+        one, flat = {"index": 0}, png((128, 128, 255))
+        spots = {"TEXCOORD_0": np.reshape(plate(0), (-1, 3))[:, [0, 2]]}
+        bent, dark = {"normalTexture": one}, {"emissiveTexture": one}
+        coated = {**bent, "extensions": {"KHR_materials_clearcoat": {"clearcoatNormalTexture": one}}}
+        # for each material where its bumps and its glow come from afterwards
+        for name, skins, content, materials, want in (
+                ("a lamp of one colour", [{"emissiveFactor": [0, 1, 0]}], flat, "keep", [(None, "new")]),
+                ("a lamp beside another part", [{"emissiveFactor": [0, 1, 0]}, {}], flat, "keep",
+                 [(None, "new"), (None, None)]),
+                ("a picture without light", [dark], flat, "keep", [(None, "old")]),
+                ("the same when merging", [dark], flat, "merge", [(None, "new")]),
+                ("a glow that stays", [dark, {"doubleSided": True}], flat[:40], "merge", [(None, "old"), (None, None)]),
+                ("bumps that stay", [coated], flat, "merge", [("old", None)]),
+                ("bumps that stay beside others", [coated, bent], flat, "merge", [("old", None), ("new", None)])):
+            path = self.scene(*((plate(n), skin, spots) for n, skin in enumerate(skins)), **self.inside(content))
+            with (self.subTest(name=name), mock.patch.object(glb.Model, "vet_moving", autospec=True) as vetted,
+                  mock.patch.object(glb.Model, "write", autospec=True, side_effect=glb.Model.write) as written):
+                after = glb.Model(self.bake(path, layout="new", materials=materials)["mesh"]["path"])
+                found = [tuple(None if info is None else "old" if after.picture(info["index"])[0] == content else "new"
+                               for info in map(skin.get, ("normalTexture", "emissiveTexture")))
+                         for skin in after.json["materials"]]
+                self.assertEqual(found, want)
+                # what is vetted before the bake is what is written after it
+                given, asked = (call.call_args.kwargs for call in (written, vetted))
+                self.assertEqual([asked["bumps"], asked["glow"], asked["stays"]],
+                                 [given["bumps"] is not None, given["glow"] is not None, given["stays"]])
+
+    def test_every_map_is_right_on_a_plain_and_a_mirrored_copy(self):
+        nodes = {}, {"scale": [-1, 1, 1], "translation": [3, 0, 0]}
+        path, own, shares, steps = self.letter(*nodes)
+        result = self.bake(path, layout="new", size=256)
+        out = result["mesh"]["path"]
+        model, _ = read_glb(out)
+        self.assertEqual(model["nodes"], [{"mesh": 0, **node} for node in nodes])
+        self.assertNotIn("TANGENT", model["meshes"][0]["primitives"][0]["attributes"])
+        self.assertEqual(result["mesh"]["props"]["warnings"],
+                         ["mesh 1 is shown mirrored, so its new normal map comes without tangents, and a viewer makes"
+                          " them itself"])
+        for turn in (np.eye(3), np.diag([-1, 1, 1])):
+            before, after = (self.viewed(file, own, shares, turn) for file in (path, out))
+            np.testing.assert_allclose(after.point, before.point, atol=1e-6)
+            np.testing.assert_allclose(before.step, steps, atol=0.01)
+            np.testing.assert_allclose(after.step, steps, atol=2)
+            self.assertLess(degrees(after.way, before.way).max(), 1)
+
+    def test_blenders_own_importer_reads_the_result(self):
+        path, own, shares, steps = self.letter({})
+        out = self.bake(path, layout="new", size=256)["mesh"]["path"]
+        bpy = adapter.bpy
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        bpy.ops.import_scene.gltf(filepath=out)
+        [thing] = [thing for thing in bpy.data.objects if thing.type == "MESH"]
+        mesh, [layer] = thing.data, thing.data.uv_layers
+        mesh.calc_tangents(uvmap=layer.name)
+        mesh.calc_loop_triangles()
+        # Blender's up is z. Each place is looked up in the triangle with the same three corners.
+        up = np.array([(1, 0, 0), (0, 0, -1), (0, 1, 0)])
+        place = np.array(thing.matrix_world)[:3, :3]
+        found = {}
+        for three in (list(triangle.loops) for triangle in mesh.loop_triangles):
+            stood = [tuple((place @ mesh.vertices[mesh.loops[loop].vertex_index].co @ up).round(3) + 0.0)
+                     for loop in three]
+            found[frozenset(stood)] = dict(zip(stood, three))
+        points = np.array(crate((0, 0, 0), (1, 1, 1)))
+        near = np.array([[found[frozenset(map(tuple, points[number]))][tuple(corner)] for corner in points[number]]
+                         for number in own])
+        spots = (np.array([[layer.uv[loop].vector for loop in three] for three in near]) * shares[:, :, None]).sum(1)
+        normals, tangents = (np.array([[getattr(mesh.loops[loop], name) for loop in three] for three in near])
+                             for name in ("normal", "tangent"))
+        signs = np.array([[mesh.loops[loop].bitangent_sign for loop in three] for three in near])
+        shader = next(node for node in thing.active_material.node_tree.nodes if node.type == "BSDF_PRINCIPLED")
+
+        def leads(socket):
+            """The numbers, at the places, of the picture that leads here, and the channel that is taken from it."""
+            [link] = socket.links
+            if link.from_node.type != "TEX_IMAGE":
+                source = {"SEPARATE_COLOR": "Color", "NORMAL_MAP": "Color"}[link.from_node.type]
+                return leads(link.from_node.inputs[source])[0], link.from_socket.name
+            image = link.from_node.image
+            picture = np.reshape(image.pixels, (*image.size[::-1], -1))[::-1, :, :3] * 255
+            return looked_up(picture, spots * (1, -1) + (0, 1)) * 255, link.from_socket.name
+        colour, glow = (leads(shader.inputs[name])[0] for name in ("Base Color", "Emission Color"))
+        np.testing.assert_allclose(colour, steps[:, :3], atol=2)
+        np.testing.assert_allclose(self.stored(self.light(glow) / 4), steps[:, 5:], atol=2)
+        for column, name, channel in ((3, "Roughness", "Green"), (4, "Metallic", "Blue")):
+            picture, taken = leads(shader.inputs[name])
+            self.assertEqual(taken, channel)
+            np.testing.assert_allclose(picture[:, ("Red", "Green", "Blue").index(taken)], steps[:, column], atol=2)
+        way = leaning(leads(shader.inputs["Normal"])[0] / 255, shares, normals, tangents, signs)
+        self.assertLess(degrees(way @ up, self.viewed(path, own, shares).way).max(), 1)
+
+    def changed(self, path, change):
+        """The scene saved again after this change of its JSON."""
+        with open(path, encoding="utf-8") as f:
+            model = json.load(f)
+        change(model)
+        return self.save("changed.gltf", json.dumps(model))
+
+    def test_the_reply_tells_what_stays_and_what_moves(self):
+        square, one = np.reshape(plate(0), (-1, 3))[:, [0, 2]], {"index": 0}
+        rows, up = {"NORMAL": [(0, 1, 0)] * 6, "TEXCOORD_0": square * 0.8 + 0.1}, [[0, 0, 0], [0, 1, 0]]
+        bent, coat = {"normalTexture": one}, {"KHR_materials_clearcoat": {"clearcoatNormalTexture": one}}
+        high, back = {"scale": [1, 1, 4]}, {"scale": [-1, 1, 1]}
+
+        def model(*skins, nodes=None, moves=(), names=(), content=png((128, 128, 255)), keys=(), weights=(), rows=rows):
+            """Plates, one for each material. names are those of the meshes, keys the meshes with shape keys, and
+            weights what sets these: for each the list of the file that holds it, its number there, and the values."""
+            path = self.scene(*((plate(n), skin, rows) for n, skin in enumerate(skins)), nodes=nodes,
+                              **self.inside(content))
+
+            def change(model):
+                for mesh, name in zip(model["meshes"], names):
+                    mesh["name"] = name
+                for number in keys:
+                    [part] = model["meshes"][number]["primitives"]
+                    part["targets"] = [{"POSITION": part["attributes"]["NORMAL"]}]
+                for holder, number, values in weights:
+                    model[holder][number]["weights"] = values
+            path = self.changed(path, change)
+            return self.moving(path, *((node, "translation", up) for node in moves)) if moves else path
+        groups = "the parts of this model count as {} groups that move apart, which do not shade each other"
+        twice = [{"mesh": 0}, {"mesh": 0}, {"mesh": 1}]
+        keyed = "Face has shape keys: colour, shade and bumps are those of the shape without them"
+        reason = "a clear coat of it has bumps of its own"
+        named = [{"name": name, **bent, "extensions": coat} for name in ("Paint", "Rim", "Roof", "Door", "Sill")]
+        nameless = [{}, {**bent, "extensions": {"KHR_materials_anisotropy": {}}}]
+        sign = {"name": "Sign", "emissiveTexture": one, "emissiveFactor": [1, 1, 1]}
+        mirrored = "its new normal map comes without tangents, and a viewer makes them itself"
+        stretched = "Post is shown stretched in more than one way; its normal map fits the first copy"
+        bare, aside = {"TEXCOORD_0": rows["TEXCOORD_0"]}, {"normalTexture": {**one, "texCoord": 1}}
+        new, keep = {"layout": "new"}, {"layout": "keep"}
+        shade = {**keep, "occlusion": "bake"}
+        for name, skins, more, settings, want in (
+                ("a plain model", [{}], {}, new, []),
+                ("two groups", [{}, {}], {"moves": [1]}, shade, [groups.format(2)]),
+                ("two groups without a shade", [{}, {}], {"moves": [1]}, {}, []),
+                ("a mesh in two groups", [{}, {}], {"nodes": twice, "moves": [1, 2], "names": ["Door"]}, shade,
+                 [groups.format(3), "Door stands in parts that move apart; its shade is that of its first copy"]),
+                ("bumps that stay", named[:1], {}, new, [f"the bumps of Paint stay on their old layout: {reason}"]),
+                ("two that become one material", named[:2], {}, {**new, "materials": "merge"},
+                 [f"the bumps of Paint and Rim stay on their old layout, each for this reason: {reason}"]),
+                ("many, and another reason", [*named, *nameless], {}, new,
+                 [f"the bumps of Paint, Rim, Roof and 2 more stay on their old layout, each for this reason: {reason}",
+                  "the bumps of material 7 stay on their old layout: it is brushed metal, which follows the old"
+                  " directions"]),
+                ("bumps only in the clear coat", [{"extensions": coat}], {}, new, []),
+                ("bumps that stay on a kept layout", named[:1], {}, keep, []),
+                ("a glow that stays", [sign], {"content": png("red")[:40]}, new,
+                 ["the glow of Sign stays on its old layout: its glow picture cannot be read here"]),
+                ("a glow without light", [{**sign, "emissiveFactor": [0, 0, 0]}], {"content": png("red")[:40]}, new,
+                 []),
+                ("bumps at a place that is no number", [aside], {"rows": {**rows, "TEXCOORD_1": [(np.nan, 0)] * 6}},
+                 new, ["the bumps of material 1 stay on their old layout: its bump picture cannot be read here"]),
+                ("bumps without a layout", [{**named[0], "normalTexture": {**one, "texCoord": 5}}], {}, new, []),
+                ("a mirrored copy", [bent], {"nodes": [{"mesh": 0}, {"mesh": 0, **back}], "names": ["Wing"]}, new,
+                 [f"Wing is shown mirrored, so {mirrored}"]),
+                ("two of them", [bent, bent, {}], {"nodes": [{"mesh": n, **back} for n in range(3)]}, new,
+                 ["mesh 1 and mesh 2 are shown mirrored, so their" + mirrored[3:]]),
+                ("a stretched copy", [bent, {}], {"nodes": [{"mesh": n, **way} for n in (0, 1) for way in ({}, high)],
+                                                  "names": ["Post", "Plain"]}, new,
+                 [stretched]),
+                ("plain parts that get flat bumps", [bent, {}, {}], {"nodes": [
+                    {"mesh": 0}, {"mesh": 1}, {"mesh": 1, **high}, {"mesh": 2, **back}]},
+                 {**new, "materials": "merge"}, []),
+                ("a stretched copy without normals", [bent], {"nodes": [{"mesh": 0}, {"mesh": 0, **high}],
+                                                              "names": ["Post"], "rows": bare}, new, [stretched]),
+                ("mirrored and stretched at once", [bent], {"nodes": [{"mesh": 0}, {"mesh": 0, "scale": [-1, 1, 4]}],
+                                                            "names": ["Post"]}, new,
+                 [f"Post is shown mirrored, so {mirrored}", stretched]),
+                ("both on a kept first layout", [bent], {"nodes": [{"mesh": 0, **way} for way in ({}, high, back)]},
+                 keep, []),
+                ("both with bumps that move to a kept layout", [aside], {
+                    "nodes": [{"mesh": 0, **way} for way in ({}, high, back)], "names": ["Post"],
+                    "rows": {**rows, "TEXCOORD_1": square}}, keep,
+                 [f"Post is shown mirrored, so {mirrored}", stretched]),
+                ("the same without normals", [bent], {"nodes": [{"mesh": 0, **way} for way in ({}, high, back)],
+                                                      "rows": bare}, keep, []),
+                ("shape keys", [{}, {}], {"names": ["Face"], "keys": [0], "weights": [("meshes", 0, [0])]}, new,
+                 [keyed]),
+                ("shape keys of a mesh that is not shown", [{}, {}], {"nodes": [{"mesh": 1}], "keys": [0]}, new, []),
+                ("one that the mesh sets", [{}], {"names": ["Face"], "keys": [0], "weights": [("meshes", 0, [0.5])]},
+                 new, [f"{keyed}, though the file sets one"]),
+                ("one that a node sets", [{}], {"names": ["Face"], "keys": [0], "weights": [("nodes", 0, [1])]}, new,
+                 [f"{keyed}, though the file sets one"]),
+                ("one that the node takes back", [{}], {"names": ["Face"], "keys": [0], "weights": [
+                    ("meshes", 0, [0.5]), ("nodes", 0, [0])]}, new, [keyed]),
+                ("one of two nodes takes it back", [{}], {"names": ["Face"], "keys": [0], "weights": [
+                    ("meshes", 0, [0.5]), ("nodes", 0, [0])], "nodes": [{"mesh": 0}] * 2}, new,
+                 [f"{keyed}, though the file sets one"]),
+                # a note never stops a bake
+                ("uneven weights", [{}], {"names": ["Face"], "keys": [0], "weights": [("meshes", 0, [[0], [0, 1]])]},
+                 new, [f"{keyed}, though the file sets one"]),
+                ("weights that are no list", [{}], {"names": ["Face"], "keys": [0], "weights": [("meshes", 0, 5)]},
+                 new, [keyed])):
+            with self.subTest(name=name):
+                self.assertEqual(self.warned(model(*skins, **more), **settings), want)
+        # of many names only the first three are told, and a name that several have is told once
+        holders = [{"name": "Oak"}, {}, {"name": "Elm"}, {"name": 7}, {"name": "Elm"}, {"name": "Fir"}]
+        for numbers, want in (([], None), ([4], "Elm is"), ([2, 4], "Elm is"), ([5, 3], "7 and Fir are"),
+                              ({2, 1, 0}, "Oak, mesh 2 and Elm are"), (range(5), "Oak, mesh 2, Elm and 1 more are"),
+                              (range(6), "Oak, mesh 2, Elm and 2 more are")):
+            self.assertEqual(adapter._told(holders, "mesh", numbers, "{} is", "{} are"), want)
+
+    def test_a_name_from_the_file_is_told_as_one_short_line(self):
+        adapter._load_blender()
+        import bake
+        for name, want in ((None, ""), ("", ""), ("Oak  {0}, left", "Oak  {0}, left"), (7, "7"), (["Oak"], "['Oak']"),
+                           ("\u0645\u06cc\u0632", "\u0645\u06cc\u0632"), ("a\r\n\tb", "a b"),
+                           (" a \x07 \n b\n", "a b"),
+                           ("a\x1b[31mb", "a [31mb"), ("a\u202eb\u2028c\ud800", "a b c"), (" \n\t ", ""),
+                           ("x" * 60, "x" * 60), ("x" * 61, "x" * 60 + "...")):
+            with self.subTest(name=name):
+                self.assertEqual(bake.one_line(name), want)
+        # every name that a bake tells goes that way: of a mesh, of an extension and of a picture
+        rough, tidy = "a\x1b[2J\n" + "x" * 99, "a [2J " + "x" * 54 + "..."
+        square = {"TEXCOORD_0": np.reshape(plate(0), (-1, 3))[:, [0, 2]], "NORMAL": [(0, 1, 0)] * 6}
+
+        def name(holder, text=rough):
+            return lambda model: model[holder][0].update(name=text)
+        mirror = [{"mesh": 0, "scale": [-1, 1, 1]}]
+        bent = {"normalTexture": {"index": 0}}
+        path = self.scene((plate(0), bent, square), nodes=mirror, **self.inside(png("red")))
+        for blank in (False, True):
+            path = self.changed(path, name("meshes", "\n\x07" if blank else rough))
+            [note] = self.warned(path, layout="new")
+            self.assertTrue(note.startswith(("mesh 1" if blank else tidy) + " is shown mirrored"), note)
+        path = self.scene((plate(0), {}), (plate(1), {"extensions": {rough: {}}}))
+        self.assertEqual(self.warned(path, materials="merge"),
+                         [f"2 materials are left; parts of the same kind differ in: {tidy}"])
+        skin = self.core(baseColorTexture={"index": 0})
+        for content, code in ((b"none", "picture.unreadable"), (png("red", (20, 20)), "picture.too-large")):
+            path = self.changed(self.scene((plate(0), skin, square), **self.inside(content)), name("images"))
+            with mock.patch.object(bake, "MOST_PICTURE", 399):
+                self.refused(path, code, re.escape(tidy))
+
+    def test_a_scene_of_four_materials_becomes_three_and_looks_the_same(self):
+        # one wave across each picture, so that what lies between two pixels is told from them
+        right, down = np.meshgrid(*[(np.arange(128) + 0.5) / 128 * 2 * np.pi] * 2)
+        pictures = [np.stack([128 + 90 * np.sin(a * right + b * down + c) for a, b, c in rows], -1).astype(np.uint8)
+                    for rows in (((1, 0, 0), (0, 1, 1), (1, 1, 2)), ((0, 1, 3), (1, 1, 4), (1, 0, 5)),
+                                 ((1, 1, 2), (1, 0, 1), (0, 1, 0)))] + [waves()]
+        lists = {"images": [], "textures": [{"source": number} for number in range(4)]}
+        for rows in pictures:
+            data = io.BytesIO()
+            Image.fromarray(rows).save(data, "PNG")
+            lists["images"] += self.inside(data.getvalue())["images"]
+        points, normals, places = ball()
+        rows = {"NORMAL": normals.reshape(-1, 3), "TEXCOORD_0": places.reshape(-1, 2) * (1, -1) + (0, 1)}
+        painted = {"COLOR_0": np.c_[points.reshape(-1, 3) * 0.3 + 0.6, np.ones(points.size // 3)]}
+
+        def skin(name, colour, rough, metal, **more):
+            core = self.core(baseColorFactor=[*colour, 1], roughnessFactor=rough, metallicFactor=metal)
+            return {"name": name, **core, **more}
+        first = skin("painted", (0.9, 0.6, 0.8), 0.9, 0.7, normalTexture={"index": 3, "scale": 1.3},
+                     emissiveTexture={"index": 2}, emissiveFactor=[1, 0.6, 0.2],
+                     extensions={self.LAMP: {"emissiveStrength": 4}})
+        first["pbrMetallicRoughness"].update(baseColorTexture={"index": 0}, metallicRoughnessTexture={"index": 1})
+        skins = [first, skin("plain", (0.1, 0.5, 0.3), 0.35, 0.8),
+                 skin("weak lamp", (0.7, 0.7, 0.7), 0.6, 0, emissiveFactor=[0, 0.5, 1]),
+                 skin("sheet", (0.8, 0.2, 0.1), 0.5, 0, doubleSided=True)]
+        path = self.scene(*((points + (3 * n, 0, 0), skin, {**rows, **(painted if n == 2 else {})})
+                            for n, skin in enumerate(skins)), **lists)
+        result = self.bake(path, layout="new", size=256, quality="fast", materials="merge")
+        props, (model, values) = result["mesh"]["props"], read_glb(result["mesh"]["path"])
+        self.assertEqual((props["materials"], len(model["materials"])), (3, 3))
+        self.assertEqual(props["warnings"],
+                         ["3 materials are left; parts of the same kind differ in: one- or two-sided, the glow"])
+        rng = np.random.default_rng(0)
+        own, shares = rng.integers(0, 4 * len(points), 20000), rng.dirichlet((1, 1, 1), 20000)
+        parts = [primitive for mesh in model["meshes"] for primitive in mesh["primitives"]]
+        # all have a normal map now, and parts can only be joined where they hold the same lists
+        self.assertEqual([sorted(part["attributes"]) for part in parts],
+                         [["NORMAL", "POSITION", "TANGENT", "TEXCOORD_0"]] * 4)
+        spots = np.concatenate([values(part["attributes"]["TEXCOORD_0"])[values(part["indices"]).ravel()]
+                                for part in parts]).reshape(-1, 3, 2) * 256
+        # how far each corner lies from the side across it, in pixels of the map
+        sides = np.linalg.norm(np.roll(spots, 1, 1) - np.roll(spots, -1, 1), axis=2)
+        heights = abs(np.linalg.det(spots[:, 1:] - spots[:, :1]))[:, None] / sides
+        inside = np.flatnonzero((shares * heights[own]).min(1) > 1.5)[:2000]
+        self.assertEqual(len(inside), 2000)
+        before, after = (self.viewed(file, own[inside], shares[inside]) for file in (path, result["mesh"]["path"]))
+        np.testing.assert_allclose(after.point, before.point, atol=1e-6)
+        np.testing.assert_allclose(after.step, before.step, atol=2)
+        self.assertLess(degrees(after.way, before.way).mean(), 0.6)
+        kept = self.bake(path, layout="new", size=256, materials="keep")["mesh"]
+        self.assertEqual((kept["props"]["materials"], "warnings" in kept["props"]), (4, False))
+        model = read_glb(kept["path"])[0]
+        self.assertEqual([skin["name"] for skin in model["materials"]], ["painted", "plain", "weak lamp", "sheet"])
+        self.assertEqual(["TANGENT" in mesh["primitives"][0]["attributes"] for mesh in model["meshes"]],
+                         [True, False, False, False])
+
+    def test_a_model_of_one_kind_has_one_material(self):
+        red, blue = (self.core(baseColorFactor=[*colour, 1]) for colour in ((1, 0, 0), (0, 0, 1)))
+        plates = self.scene((plate(0), red), (plate(1), blue), name="plates.gltf")
+        dark = self.scene((plate(0), red), (plate(1), {"emissiveTexture": {"index": 0}}), name="dark.gltf",
+                          **self.inside(png("white")))
+        strong = self.scene((plate(0), red), (plate(1), {"extensions": {self.LAMP: {"emissiveStrength": 5}}}),
+                            name="strong.gltf")
+        glass = self.scene((plate(0), red), (plate(1), blue), (plate(2), self.glass(1)), name="glass.gltf")
+        for name, path, count in (("one", CUBE, 1), ("two colours", plates, 1), ("a picture without light", dark, 1),
+                                  ("a strength without light", strong, 1), ("with glass", glass, 2)):
+            with self.subTest(name=name):
+                props = self.bake(path, materials="merge")["mesh"]["props"]
+                self.assertEqual((props["materials"], props.get("warnings")), (count, None))
 
     def test_other_kinds_of_file_are_baked_too(self):
         red = "".join(f"{x} {y} 0 255 0 0\n" for x, y in ((0, 0), (1, 0), (1, 1), (0, 1)))

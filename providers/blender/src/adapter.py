@@ -192,12 +192,15 @@ def bake_model(path, settings, out_dir):
             stays = bake.stays(model, pictures)
             bpy.ops.wm.read_factory_settings(use_empty=True)        # not before: a refusal above needs no scene
             flat, places, gap, props = _choose_layout(model, shape, settings, stays)
-            if props["layout"] == "new":        # with a kept one the writer reads no other picture
-                model.vet_moving(baked=True)
             drawn, spots = bake.without_lines(model, shape, flat)
             thing, order, meshes, turns = bake.stage(model, drawn, spots)
             clear, plain = bake.dress(meshes, order, model, drawn, work, settings["near"], settings["reach"], stays)
-            tangents = bake.relief(thing, order, model, drawn, places, turns, props["layout"] == "kept", stays)
+            # the ZIP always has six maps, but the model only those that show something on it
+            bumpy, glows = _has_bumps_and_glow(model, plain, stays, settings["materials"] == "merge")
+            if props["layout"] == "new":        # with a kept one the writer reads no other picture
+                model.vet_moving(baked=True, bumps=bumpy, glow=glows, stays=stays)
+            tangents = bake.relief(thing, order, model, drawn, places, turns, props["layout"] == "kept", stays,
+                                   every=bumpy and settings["materials"] == "merge")
         most = bake.PASSES[settings["quality"]]
         sides = {way: bake.passes(model, pictures, size, way, most, stays) if props["layout"] == "kept" else most
                  for way in ("colour", "clear", "values", "glow", "bumps") if way not in plain}
@@ -220,7 +223,7 @@ def bake_model(path, settings, out_dir):
         tiny, share = bake.tiny(model, shape, drawn, flat, size)
         notes = [_replaced(model, settings, props), _mixed(model, drawn, spots, settings, stays),
                  _blurred(bake.detail(model, drawn, spots, pictures), size), _too_small(tiny, share, size),
-                 unshaded]
+                 unshaded, *_exceptions(model, settings, props, stays)]
         notes = [note for note in notes if note]        # the other values of the reply are not printed
         packed = _as_png(np.dstack([kept[name] for name in ("occlusion", "roughness", "metallic")]))
         staged = {name: os.path.join(work, name) for name in ("model.glb", "maps.zip")}
@@ -230,14 +233,19 @@ def bake_model(path, settings, out_dir):
                 entry.create_system = 3         # else it names the system, and Windows gives other bytes
                 archive.writestr(entry, data)
         with _while_writing():      # a short carried list is found here, not before, and is the model's fault
-            model.write(staged["model.glb"], places, files["base_color"], packed, kept=props["layout"] == "kept",
-                        occlusion=settings["occlusion"] != "none")
+            materials, differ = model.write(
+                staged["model.glb"], places, files["base_color"], packed, kept=props["layout"] == "kept",
+                bumps=files["normal"] if bumpy else None, glow=files["emissive"] if glows else None, tangents=tangents,
+                stays=stays, merge=settings["materials"] == "merge", occlusion=settings["occlusion"] != "none")
+        if differ:
+            differ = ", ".join(map(bake.one_line, differ))      # an extension has its name from the file
+            notes.append(f"{materials} materials are left; parts of the same kind differ in: {differ}")
         outs = {name: os.path.join(out_dir, name) for name in staged}
         for name, out in outs.items():
             os.replace(staged[name], out)
     return {"mesh": {"path": outs["model.glb"], "format": "glb",
                      "props": {"faces": faces, "size": size, **props,
-                               "samples": rays, "tiny_pieces": tiny, "tiny_share": share,
+                               "materials": materials, "samples": rays, "tiny_pieces": tiny, "tiny_share": share,
                                "format": "glb", **({"warnings": notes} if notes else {})}},
             "maps": {"path": outs["maps.zip"], "format": "zip",
                      "props": {"files": len(files), "width": size, "height": size}}}
@@ -335,6 +343,78 @@ def _unshaded(model, occlusion):
     if occlusion == "none" and own:
         return "the occlusion picture of the model was left out, as the setting says"
     return None
+
+
+def _has_bumps_and_glow(model, plain, stays, merge):
+    """Whether the maps of the bumps and of the glow show anything, so that the model gets them.
+
+    plain is what bake.dress returned, and stays what bake.stays did."""
+    glows = "glow" not in plain or plain["glow"].any()
+    if merge and not glows:
+        # A material that gives no light can still name a picture or a strength for it. Nobody sees that, but it would
+        # set the material apart from others. The black map takes its place.
+        matters = [model.matter(part) for part in model.parts if part.primitive.get("material") not in stays[1]]
+        glows = any(matter.glow is not None or matter.power is not None for matter in matters)
+    return "bumps" not in plain, bool(glows)
+
+
+def _exceptions(model, settings, props, stays):
+    """What to say where the maps do not hold for every part or every pose: a sentence or None for each reason.
+
+    stays is what the function of that name of bake returned. This is asked before the model is written, since materials
+    that become one lose their names."""
+    import bake
+    meshes, shown = model.json["meshes"], model.stands(shown=True)
+    if settings["occlusion"] == "bake":
+        groups, several = bake.moving_groups(model)
+        if groups > 1:
+            yield f"the parts of this model count as {groups} groups that move apart, which do not shade each other"
+        yield _told(meshes, "mesh", several, "{} stands in parts that move apart; its shade is that of its first copy",
+                    "{} stand in parts that move apart; their shade is that of their first copy")
+    if props["layout"] == "new":        # a kept layout is no old one
+        # Only what somebody sees is told: a clear coat can be the reason where the material itself has no bumps, and a
+        # picture of the glow can stay where nothing glows. One that cannot be read may show something.
+        looks = [(part.primitive.get("material"), part) for part in model.parts]
+        bumpy = {number for number, part in looks
+                 if number in stays[0] and bake._shows(model, part, model.matter(part).bumps) is not False}
+        bright = {number for number, part in looks if number in stays[1] and any(model.lamp(part)[0])}
+        for what, reasons, seen in (("the bumps of {} stay on their old layout", stays[0], bumpy),
+                                    ("the glow of {} stays on its old layout", stays[1], bright)):
+            kept = {number: reason for number, reason in reasons.items() if number in seen}
+            for reason in dict.fromkeys(kept.values()):
+                yield _told(model.json["materials"], "material", [number for number in kept if kept[number] == reason],
+                            f"{what}: {reason}", f"{what}, each for this reason: {reason}")
+    mirrored, stretched = bake.poses(model)
+    # Flat bumps are right on each copy, and so are those that come back as they were, as relief has it.
+    turned = {part.mesh for part in model.parts if (info := bake._bumps(model, part, stays))
+              and not (props["layout"] == "kept" and bake._as_it_lies(info))}
+    yield _told(meshes, "mesh", turned & mirrored,
+                "{} is shown mirrored, so its new normal map comes without tangents, and a viewer makes them itself",
+                "{} are shown mirrored, so their new normal map comes without tangents, and a viewer makes them itself")
+    yield _told(meshes, "mesh", turned & stretched,
+                "{} is shown stretched in more than one way; its normal map fits the first copy",
+                "{} are shown stretched in more than one way; their normal map fits the first copy")
+    keyed = {part.mesh for part in model.parts if part.primitive.get("targets") and part.mesh in shown}
+    # what a node says counts before what its mesh does
+    weights = [model.json["nodes"][node].get("weights") or meshes[number].get("weights")
+               for number in keyed for _, _, node in shown[number]]
+    that = "shape keys: colour, shade and bumps are those of the shape without them"
+    that += ", though the file sets one" if any(isinstance(rows, list) and any(rows) for rows in weights) else ""
+    yield _told(meshes, "mesh", keyed, "{} has " + that, "{} have " + that)
+
+
+def _told(holders, kind, numbers, one, many):
+    """A sentence with the names of these meshes or materials in place of {}, or None when there are none.
+
+    one is the sentence for a single name and many for more, of which only the first three are told. What has no name is
+    told by its number, counted from 1."""
+    import bake
+    names = [bake.one_line(holders[number].get("name")) or f"{kind} {number + 1}" for number in sorted(numbers)]
+    names = list(dict.fromkeys(names))          # different meshes can have the same name
+    if len(names) < 2:
+        return one.format(*names) if names else None
+    last = names[-1] if len(names) <= 3 else f"{len(names) - 3} more"
+    return many.format(", ".join(names[:min(len(names) - 1, 3)]) + f" and {last}")
 
 
 def _as_png(rows):

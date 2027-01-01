@@ -22,17 +22,15 @@ Each command makes two files: `robot.mesh.glb`, the model, and `robot.maps.zip` 
 | `normal.png` | Which way the bumps lean: green is up (+Y), and light blue is flat | Normal | Linear |
 | `emissive.png` | What glows, and in which colour; all else is black | Emissive | sRGB |
 
-The model itself holds two new pictures: the colour, and one with the occlusion, roughness and metallic in its red,
-green and blue channels. Its bumps and its glow keep their old pictures.
+The model itself holds the colour, and one picture with the occlusion, roughness and metallic in its red, green and blue
+channels. If it has bumps or a glow, it also gets a picture for each, a black one where a material names a glow that
+gives no light. The ZIP has all six in any case.
 
-`normal.png` holds the bumps with their strength, turned to the shared layout. Its directions follow MikkTSpace, the
-standard of game engines, or the tangents of the file where these still fit. It is flat where the bumps of the model
-have to stay as they are: on brushed metal, where a clear coat or another look of the part has bumps of its own, where a
-movement changes them, and where their picture cannot be opened.
+`normal.png` holds the bumps with their strength, turned to the shared layout. Where the bumps had another layout, the
+model also gets fresh tangents, the directions that the picture is read by. They follow MikkTSpace, the standard of game
+engines.
 
-`emissive.png` holds the picture of the glow times its colour, but not how strong a lamp is. Where a movement changes
-the colour or the strength of a glow, it holds the picture before it is multiplied by them, and white if there is none.
-It is black also where a movement shifts the picture of the glow, and where that picture cannot be opened.
+`emissive.png` holds the picture of the glow times its colour. How strong a lamp is stays in the material.
 
 The input can be GLB, STL or PLY, an OBJ that names no colour file (`.mtl`), or a glTF that holds everything inside. An
 OBJ that names one, or a glTF that needs other files next to it, has to be exported as GLB first. The result is always
@@ -42,7 +40,10 @@ a GLB.
 
 - Parts, bones, movements, cameras and notes stay, and so do extensions that the bake does not know. "Limits" and
   "Rare cases" name the few movements that do not.
-- Bumps and glow keep their own pictures on their old layout in the GLB.
+- Some bumps and glows cannot go into the maps. They keep their old picture and layout in the model, and the map is flat
+  or black there. Bumps stay on brushed metal, where a clear coat or another look of the part has bumps of its own, and
+  where a movement changes them. A glow stays where a movement shifts its picture. Both stay where their picture cannot
+  be read.
 - Colours painted on corners go into the picture, but only the first set of them. If the file has more sets, they stay,
   and the first one becomes plain white.
 - If a file holds several looks to choose from, the maps belong to the one that it opens with. The others keep
@@ -83,8 +84,9 @@ since their pixels are seen larger: twice as many up to 1448 pixels, and four ti
 
 - `--layout auto` keeps the model's own layout if every surface has room on it and none shares a pixel with one that
   looks different. Mirrored halves on one place look the same, so they stay, and a picture that is turned, repeats or
-  uses another layout is no reason for a new one. A picture that lies on the kept layout
-  as it is and has the size of the maps comes back pixel by pixel.
+  uses another layout is no reason for a new one. An overlap narrower than about one and a half pixels can go unseen,
+  also with `keep`. If all pictures for a map lie on the kept layout as they are and have the size of the maps, they
+  come back pixel by pixel.
   `auto` makes a new layout if a part has none, if a corner lies outside the picture, if a surface has no area in it, if
   the layout is smaller than a pixel, if surfaces that look different share pixels, or if the surfaces of the layout add
   up to more than 16 times the picture.
@@ -95,6 +97,21 @@ since their pixels are seen larger: twice as many up to 1448 pixels, and four ti
 - `--gap` is the room between two pieces of a new layout, 16 pixels if nothing is said. It gets smaller where it would
   take too much room from the pieces, as with very many pieces or small maps. The margin drawn around each piece is half
   of it, at least one pixel, with a kept layout as well.
+
+## Materials
+
+After a bake the colours are in the pictures, so most parts no longer need a material of their own. They share one, and
+a program can draw them faster. Materials that become one get the name `baked`.
+
+Solid, cut-out, see-through and glass parts never share one. Nor do parts that differ in something that is not in the
+maps, such as how strong they glow or whether they are seen from both sides. A material that a movement or a click
+changes stays alone.
+
+`--materials keep` leaves every material under its name. Choose it in two cases:
+
+- A program finds the materials by their names.
+- The file uses an extension of its own that names a material by a bare number. Merging cannot see such a number, and
+  the parts may have moved to another material.
 
 ## Warnings
 
@@ -110,6 +127,13 @@ since their pixels are seen larger: twice as many up to 1448 pixels, and four ti
 - **Pixels are used by surfaces that look different there**, in their materials, in the colours of their corners or in
   the places of their pictures. This comes only with `keep`. Where such surfaces share a place, all show the look of one
   of them. Choose `auto` or `new`.
+- **Bumps or a glow stay on their old layout**, with the material and the reason. They look as before.
+- **Materials are left**, and in what they differ. Make that the same in a 3D program if you want fewer.
+- **Parts move apart**, or a mesh stands in several of them. See "Occlusion".
+- **A mesh is shown mirrored**, and its bumps had another layout. It gets no tangents, since three.js reads them wrongly
+  on a mirrored copy. Viewers then make their own.
+- **A mesh is shown stretched in more than one way.** Its bumps fit the first copy, and are less exact on the others.
+- **A mesh has shape keys.** The maps show the shape without them, also where the file sets one.
 
 ## Occlusion
 
@@ -133,6 +157,9 @@ since their pixels are seen larger: twice as many up to 1448 pixels, and four ti
   creases.
 - With many small things in one scene, the longest side is that of the whole scene. On a table of 4 m, even the smallest
   `--reach`, 0.01, is 4 cm. If that is too far for the things on it, bake each in a file of its own.
+- Parts that move apart do not shade each other, so a door that opens leaves no shade behind. Parts that stand still, or
+  that hang below the same node that moves, shade each other. Parts that move alike, each by a node of its own, count as
+  apart.
 - A mesh on bones is baked alone, in its stored pose. Other parts do not shade it, it shades no other part, and
   `--reach` and `--near` are shares of its own longest side.
 - Hard and smooth edges follow the file. A sheet that is seen from both sides gets the shade of its front.
@@ -152,14 +179,18 @@ plate half as thick as the reach 75% of the light is left, under a thinner one o
 
 - Bake before you compress a model. One with mesh compression is refused, and so is one in which a picture that
   goes into the maps is packed only for graphics cards.
-- The colour, roughness and metallic factors are 1 afterwards. Code that sets them now multiplies the maps.
-- The materials are not merged, so the number of draws does not get smaller.
+- The factors of colour, roughness and metallic are 1 afterwards. So are the factor of the glow and the scale of the
+  bumps, if the model has any. Code that sets them now multiplies the maps. Only where a movement changes the colour or
+  the strength of a glow, these stay in the material, and the map holds the picture alone, or white if there is none.
+- The normal map is `+Y`, as glTF has it. For a program that expects `-Y`, invert its green channel.
 - A light map on top that holds the same soft shade darkens the model twice.
 - Other layouts keep their numbers. With a new layout, the old first one moves to the first free number if a picture
   still uses it. If none does, it is left out.
 - The pictures in the ZIP count from the top left, as the layout in the GLB does.
-- Uncompressed and with their smaller copies, the two new pictures take about 11 MB of graphics memory at 1024
-  pixels, 45 MB at 2048 and 179 MB at 4096.
+- Uncompressed and with its smaller copies, each picture in the model takes about 22 MB of graphics memory at 2048
+  pixels, so 89 MB for all four. At 1024 it is a quarter of that, and at 4096 four times as much.
+- The same model and settings give the same bytes on the same machine and Blender. On another system the pieces of a new
+  layout may lie elsewhere.
 
 ## Limits
 
@@ -167,14 +198,11 @@ plate half as thick as the reach 75% of the light is left, under a thinner one o
 - Save the pictures of the model as PNG, JPEG or WebP. BMP, PSD, SGI, TGA and TIFF work too. A picture whose true size
   cannot be told before it is opened is refused (`picture.unreadable`): AVIF, HEIC, DDS, JPEG 2000, HDR or EXR. An AVIF
   is refused also when the file names a plain PNG as its fallback.
-- A picture with more pixels than 8192 by 8192 is refused as well. Both rules are for the pictures that the bake reads,
-  not for bumps and glow.
+- A picture with more pixels than 8192 by 8192 is refused as well. If only bumps or a glow use a picture that breaks one
+  of these two rules, the model is baked and they stay as they are.
 - A model with more than a million triangles is refused. Make it lighter in a 3D program first. For a model without
   pictures, bones and movements, `3d.mesh.decimate` does it too.
 - A scan that falls into too many pieces for the maps is refused. Choose a larger `--size`, or make it lighter.
-- There is no normal map for the new layout.
-- Parts that move against each other keep the shade of the pose in the file. Bake them apart if that shows. Shape keys
-  are not followed: the shade is that of the shape without them, also where the file sets one.
 - In a GLB or glTF, a part without a material is baked as metal, since the format says so. After `3d.uv.unwrap` the same
   part is no metal. If the part is not metal, give it a material that says so.
 - A movement that changes a baked value of a material that the parts show, such as its colour, is refused
