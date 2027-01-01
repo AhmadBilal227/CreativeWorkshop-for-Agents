@@ -160,6 +160,31 @@ def one_long(rows):
     return rows / np.linalg.norm(rows, axis=-1, keepdims=True)
 
 
+def ribbon(line, wide=0.1, closed=False):
+    """The triangles of a flat strip that faces up and runs along this line, or round it: two for each stretch."""
+    line = np.array(line, float)
+    ways = one_long(np.diff(line, axis=0, append=line[:1]))[:len(line) - (not closed)]
+    sides = np.c_[ways[:, 1], -ways[:, 0]]
+    at = (sides + np.roll(sides, 1, 0)) if closed else (np.r_[sides, sides[-1:]] + np.r_[sides[:1], sides])
+    at = at / (at ** 2).sum(1)[:, None] * 2 * wide          # where the edges of both stretches meet
+    low, high = np.insert(line, 1, 0, 1), np.insert(line + at, 1, 0, 1)
+    here = np.arange(len(ways))
+    then = (here + 1) % len(line)
+    return np.concatenate((np.stack((low[here], high[then], high[here]), 1),
+                           np.stack((low[here], low[then], high[then]), 1)))
+
+
+# Strips of a building, and how many parts each has to be cut into: the corner of a cornice, a window frame, a round rim
+# and one of 16 straight sides, an edge that goes round a window and on beside it, and a pipe with several bends.
+ROUND = np.c_[np.cos(np.arange(64) * np.pi / 32), np.sin(np.arange(64) * np.pi / 32)]
+STRIPS = {"an L": (ribbon([(0, 8), (0, 0), (8, 0)]), 2),
+          "a frame": (ribbon([(0, 0), (0, 5), (8, 5), (8, 0)], closed=True), 4),
+          "a rim": (ribbon(ROUND * 4, closed=True), 8),
+          "sixteen sides": (ribbon(ROUND[::4] * 4, closed=True), 16),
+          "a hat": (ribbon([(0, 0), (3, 0), (3, 3), (6, 3), (6, 0), (9, 0)]), 5),
+          "several bends": (ribbon([(0, 0), (4, 0), (4, 2.4), (7.2, 2.4), (7.2, 6.4), (2.4, 6.4), (2.4, 9.6)]), 6)}
+
+
 def coded(*way):
     """A direction as the three bytes of a normal map."""
     return np.floor((one_long(np.array(way, float)) + 1) / 2 * 255 + 0.501).astype(np.uint8)
@@ -2174,6 +2199,226 @@ class BakeTests(test_adapter.UnwrapTests):
         self.assertEqual(np.flatnonzero(label == label[0]).tolist(), [0, 1])
         self.assertEqual(label.max(), 1)
 
+    def beside_a_slab(self, *strips):
+        """These strips around a slab of 4 by 4, all of them apart."""
+        return np.concatenate([plate(0, 4.0, -10), *(np.add(strip, (12 * n, 0, 0)) for n, strip in enumerate(strips))])
+
+    def straightened(self, triangles, size=512, gap=8):
+        """The surface, its layout in rows, and the one with its bent pieces cut."""
+        import unwrap
+        shape, _, rows = self.laid_out(triangles, size, gap, True)
+        return shape, rows, unwrap.straighten(shape, rows, size, gap)
+
+    def test_bent_strips_are_cut_so_that_the_map_gets_full(self):
+        adapter._load_blender()
+        import unwrap
+        for name, (strip, parts) in STRIPS.items():
+            with self.subTest(name=name), mock.patch.object(unwrap, "_sides", wraps=unwrap._sides) as parted:
+                shape, rows, cut = self.straightened(self.beside_a_slab(strip, strip, strip))
+                for _, label, pairs, *_ in (call.args for call in parted.call_args_list):
+                    np.testing.assert_array_equal(*label[pairs].T)          # what is cut stays so
+                self.assertGreater(unwrap.used(cut), 2.3 * unwrap.used(rows))       # 1.5 times as many pixels each way
+                before, label = (shape.pieces(flat)[0] for flat in (rows, cut))
+                self.assertEqual(before.max() + 1, 4)
+                self.assertEqual(label.max() + 1, 1 + 3 * parts)
+                self.assertEqual(label[0], label[1])            # the slab stays whole
+                self.assertEqual(np.count_nonzero(label == label[0]), 2)
+                # all grow alike, and none comes out mirrored
+                areas = [np.linalg.det(flat[:, 1:] - flat[:, :1]) for flat in (rows, cut)]
+                self.assertLess(np.ptp(areas[1] / areas[0]), 1e-3 * np.mean(areas[1] / areas[0]))
+                self.assertEqual(len(unwrap._overlaps(cut, label)), 0)
+                wide, tall = np.subtract(*unwrap._boxes(cut, label)[::-1]).T
+                self.assertTrue((wide > tall - 1e-6).all())         # each part is turned to lie
+                # the boxes keep their gap, from each other and from the edges of the picture
+                low, high = (rows * 512 for rows in unwrap._boxes(cut, label))
+                self.assertGreater(low.min(), 7.99)
+                self.assertLess(high.max(), 504.01)
+                for one, two in itertools.combinations(range(len(low)), 2):
+                    self.assertGreater(np.maximum(low[one] - high[two], low[two] - high[one]).max(), 7.99)
+
+    def test_the_last_digits_do_not_decide_where_a_strip_is_cut(self):
+        # Another system rounds them otherwise. The square in the corner is as near to one arm as to the other, and all
+        # parts are equally long.
+        adapter._load_blender()
+        import unwrap
+        corner = np.concatenate([ribbon(line) for line in ([(0.1, 0), (8, 0)], [(0, 0), (0.1, 0)], [(0, 0), (0, 7.9)])])
+        shape, rows, cut = self.straightened(self.beside_a_slab(corner, corner, corner))
+        spots, own = np.unique(rows.reshape(-1, 2), axis=0, return_inverse=True)
+        random = np.random.default_rng(0)
+        for _ in range(5):
+            moved = (spots + random.uniform(-1e-13, 1e-13, spots.shape))[own.ravel()].reshape(rows.shape)
+            np.testing.assert_allclose(unwrap.straighten(shape, moved, 512, 8), cut, atol=1e-7)
+
+    def test_what_is_not_worth_a_seam_is_not_cut(self):
+        adapter._load_blender()
+        import unwrap
+        frame, rim = STRIPS["a frame"][0], STRIPS["a rim"][0]
+        for name, triangles in (("a slab", self.beside_a_slab()), ("a box", np.array(crate((0, 0, 0), (1, 1, 1)))),
+                                ("bars", self.beside_a_slab(*[ribbon([(0, 0), (8, 0)])] * 3)),
+                                ("a wide frame", self.beside_a_slab(ribbon([(0, 0), (0, 5), (5, 5), (5, 0)], 1, True))),
+                                ("a small rim", self.beside_a_slab(rim * 0.03)),
+                                ("a frame alone, whose longest side stays as long", frame)):
+            with self.subTest(name=name), mock.patch.object(unwrap, "_turn", wraps=unwrap._turn) as turned:
+                self.assertTrue(self.straightened(triangles)[2] is None)
+                self.assertEqual(turned.call_count > 1, name.startswith("a frame"))         # nor is it tried
+        shape, _, rows = self.laid_out(self.beside_a_slab(), 512, 8, True)
+        with mock.patch.object(unwrap, "_fit", side_effect=AssertionError("packed again")):
+            self.assertIsNone(unwrap.straighten(shape, rows, 512, 8))
+        shape, _, rows = self.laid_out(self.beside_a_slab(*[frame] * 3), 512, 8, True)
+        with mock.patch.object(unwrap, "_fit", return_value=None):          # no room for so many parts and gaps
+            self.assertIsNone(unwrap.straighten(shape, rows, 512, 8))
+        # where the gap asked for does not fit beside so many parts, it gets no smaller for them
+        for name in ("an L", "a rim"):
+            path, gaps = self.gltf(self.beside_a_slab(*[STRIPS[name][0]] * 3)), []
+            for way in (unwrap.straighten, lambda *asked: None):
+                with mock.patch.object(unwrap, "straighten", way):
+                    gaps.append(self.bake(path, layout="new", gap=16)["mesh"]["props"]["gap"])
+            self.assertEqual(*gaps)
+
+    def test_a_wide_gap_makes_fewer_parts(self):
+        adapter._load_blender()
+        import unwrap
+        shape, _, rows = self.laid_out(self.beside_a_slab(*[STRIPS["a rim"][0]] * 3), 512, 8, True)
+        parts = [shape.pieces(unwrap.straighten(shape, rows, 512, gap))[0].max() for gap in (1, 8, 24)]
+        self.assertEqual(parts, [48, 24, 24])           # sixteen lines around each rim, or eight
+        # the gap around the whole piece is saved as well
+        shape, _, rows = self.laid_out(self.beside_a_slab(*[STRIPS["several bends"][0]] * 3), 512, 8, True)
+        self.assertEqual(shape.pieces(unwrap.straighten(shape, rows, 512, 24))[0].max(), 18)
+
+    def test_small_pieces_beside_bent_strips_are_left_alone(self):
+        # each of them would be worth it, but all together they waste less than a tenth of the surface
+        adapter._load_blender()
+        import unwrap
+        for count, parts in ((12, 1), (16, 2)):
+            small = np.concatenate([np.add(STRIPS["an L"][0] * 0.05, (k, 0, 20)) for k in range(count)])
+            shape, _, rows = self.laid_out(
+                np.concatenate((self.beside_a_slab(*[STRIPS["an L"][0]] * 3), small)), 2048, 1, True)
+            cut = unwrap.straighten(shape, rows, 2048, 1)
+            self.assertEqual(shape.pieces(cut)[0].max() + 1, 1 + 3 * 2 + count * parts)
+
+    def test_many_bent_pieces_are_all_cut(self):
+        # none of them takes much of the map, and equal ones go the same way: in the file they differ by a rounding
+        adapter._load_blender()
+        import unwrap
+        for name, count, size in (("an L", 201, 2048), ("a frame", 160, 1024)):
+            strip, parts = STRIPS[name]
+            shape, rows, cut = self.straightened(
+                np.concatenate([np.add(strip, (k % 15 * 12, 0, k // 15 * 12)) for k in range(count)]), size, 2)
+            self.assertEqual(shape.pieces(rows)[0].max() + 1, count)
+            self.assertEqual(shape.pieces(cut)[0].max() + 1, count * parts)
+            self.assertGreater(unwrap.used(cut), 8 * unwrap.used(rows))
+
+    def test_a_piece_is_looked_at_once(self):
+        adapter._load_blender()
+        import unwrap
+        strips = [STRIPS[name][0] for name in ("sixteen sides", "an L", "a frame")]
+        for name, triangles, gap, seen in (
+                ("a rim that stays whole", self.beside_a_slab(STRIPS["a rim"][0]), 64, [128] * 3),
+                ("parts that are straight", self.beside_a_slab(*strips), 2, [32 + 4 + 8] * 3),
+                ("nothing that is bent", self.beside_a_slab(), 2, [])):
+            shape, _, rows = self.laid_out(triangles, 512, 2, True)
+            with self.subTest(name=name), mock.patch.object(unwrap, "_sides", wraps=unwrap._sides) as parted:
+                unwrap.straighten(shape, rows, 512, gap)
+                self.assertEqual([len(call.args[0]) for call in parted.call_args_list], seen)
+
+    def test_the_end_of_a_strip_is_no_part(self):
+        # An L of four squares across, with one short arm: the squares at its ends are nearer to the line across it than
+        # to the one along it.
+        adapter._load_blender()
+        y, x = (grid.ravel() for grid in np.mgrid[:20, :80])
+        here = (x < 4) | (y < 4)
+        corner = np.concatenate([np.add(plate(0, 0.1, 0), (0.1 * a, 0, 0.1 * b)) for a, b in zip(x[here], y[here])])
+        shape, rows, cut = self.straightened(self.beside_a_slab(corner, corner, corner), gap=2)
+        self.assertEqual(shape.pieces(rows)[0].max() + 1, 4)
+        label = shape.pieces(cut)[0]
+        self.assertEqual(label.max() + 1, 1 + 3 * 2)
+        self.assertGreater(np.bincount(label)[1:].min(), 120)           # of the 768 triangles of each
+
+    def test_triangles_that_all_sides_hold_are_cut_too(self):
+        # Two lie on each other at the end of an L, as a sheet with a front and a back has. The larger two are a part of
+        # their own, in which no triangle has a free side.
+        adapter._load_blender()
+        import unwrap
+        strip = STRIPS["an L"][0][:, :, [0, 2]]
+        for tip in ((8.05, -0.05), (9.5, 4)):
+            tip = [[(8, 0), tip, (8, -0.1)]] * 2
+            slab = [[(20, 0), (24, 0), (24, 4)], [(20, 0), (24, 4), (20, 4)]]
+            flat = np.concatenate((strip, slab, tip)) / 24
+            corners = np.unique(flat.reshape(-1, 2).round(6), axis=0, return_inverse=True)[1].reshape(-1, 3)
+            shape = SimpleNamespace(corners=corners)
+            shape.pieces = functools.partial(unwrap.Shape.pieces, shape)
+            self.assertEqual(shape.pieces(flat)[0].max(), 1)
+            cut = unwrap.straighten(shape, flat, 512, 4)
+            low, high = (rows * 512 for rows in unwrap._boxes(cut, shape.pieces(cut)[0]))
+            self.assertGreater(low.min(), 3.99)
+            self.assertLess(high.max(), 508.01)
+            self.assertGreater(unwrap.used(cut), 2 * unwrap.used(flat))
+
+    def test_a_wide_ring_that_wins_nothing_gets_no_seams(self):
+        # beside two Ls, whose arms decide how large everything gets
+        adapter._load_blender()
+        corner, ring = STRIPS["an L"][0], ribbon(ROUND * 4, 1.3, closed=True) / 2
+        shape, _, cut = self.straightened(self.beside_a_slab(corner, corner, ring)[2:])
+        self.assertEqual(shape.pieces(cut)[0].max() + 1, 2 * 2 + 1)
+
+    def test_a_cut_layout_is_taken_only_where_it_is_fuller_in_the_end(self):
+        # Blender's packer may have filled the empty boxes with other pieces
+        adapter._load_blender()
+        import bake
+        import unwrap
+        path = self.gltf(self.beside_a_slab(*[STRIPS["an L"][0]] * 3))
+        with mock.patch.object(unwrap, "pack", wraps=unwrap.pack) as packed:
+            props = self.bake(path, layout="new")["mesh"]["props"]
+        self.assertEqual((props["pieces"], props["gap"], props["shared_pixels"], "warnings" in props), (7, 2, 0, False))
+        self.assertEqual(packed.call_count, 2)
+        real, made = unwrap.straighten, []
+
+        def cut(*asked):
+            made.append(real(*asked))
+            return made[-1]
+        for full, shared, pieces in ((1.22, (0, 0), 7), (1.2, (0, 0), 4), (2, (0, 1), 4), (2, (1, 1), 7),
+                                     (2, (3, 1), 7)):
+            with (self.subTest(full=full, shared=shared), mock.patch.object(unwrap, "straighten", cut),
+                  mock.patch.object(unwrap, "pack", lambda shape, copy, flat, *asked, **more: flat),
+                  mock.patch.object(unwrap, "used", lambda flat: full if flat is made[-1] else 1),
+                  mock.patch.object(bake, "shared_pixels", side_effect=shared)):
+                props = self.bake(path, layout="new")["mesh"]["props"]
+                self.assertEqual((props["pieces"], props["shared_pixels"]), (pieces, shared[pieces == 7]))
+
+    def test_no_seam_shows_where_a_rim_is_cut(self):
+        # a round rim with a soft run of colours and bumps, as it is and mirrored, seen along the sides of its triangles
+        adapter._load_blender()
+        import unwrap
+        size, lists = np.linspace(0, 1, 128), {"images": [], "textures": [{"source": 0}, {"source": 1}]}
+        across, down = np.meshgrid(size, size)
+        for rows in (np.rint(np.dstack((across, down, (across + down) / 2)) * 255).astype(np.uint8), waves(128)):
+            data = io.BytesIO()
+            Image.fromarray(rows).save(data, "PNG")
+            lists["images"] += self.inside(data.getvalue())["images"]
+        rim = STRIPS["a rim"][0]
+        skin = {**self.core(baseColorTexture={"index": 0}, roughnessFactor=0.1), "normalTexture": {"index": 1}}
+        strip = self.beside_a_slab(rim)[::-1]           # the rim comes first
+        flat = strip.reshape(-1, 3)[:, [0, 2]]
+        nodes = {}, {"scale": [-1, 1, 1], "translation": [20, 0, 0]}
+        path = self.scene((strip, skin, {"NORMAL": [(0, 1, 0)] * len(flat), "TEXCOORD_0": flat / 10 + 0.5}),
+                          nodes=[{"mesh": 0, **node} for node in nodes], **lists)
+        own = np.repeat(np.arange(len(rim)), 9)
+        shares = [np.roll((part, 1 - part, 0), turn) for turn in range(3) for part in (0.2, 0.5, 0.8)]
+        shares = np.tile(shares, (len(rim), 1))
+        off, pieces = [], []
+        for way in (unwrap.straighten, lambda *asked: None):
+            with mock.patch.object(unwrap, "straighten", way):
+                result = self.bake(path, layout="new", size=512, gap=8)
+            pieces.append(result["mesh"]["props"]["pieces"])
+            for turn in (np.eye(3), np.diag([-1, 1, 1])):
+                before, after = (self.viewed(file, own, shares, turn) for file in (path, result["mesh"]["path"]))
+                off.append((abs(after.step - before.step)[:, :3].max(), degrees(after.way, before.way).max()))
+        cut, whole = np.max(off[:2], 0), np.max(off[2:], 0)
+        self.assertGreater(pieces[0], pieces[1] + 3)
+        self.assertLess(cut[0], 1)          # of 255, and of the degrees that the bumps point elsewhere
+        self.assertLess(cut[1], 1)
+        self.assertTrue((cut <= whole).all(), (cut, whole))             # since the rim has more pixels now
+
     def test_pieces_are_packed_fuller_than_in_rows(self):
         size, gap = 128, 2
         shape, copy, rows = self.laid_out(self.angles(4), size, gap)
@@ -2273,7 +2518,8 @@ class BakeTests(test_adapter.UnwrapTests):
                                           (angles, "finest", 4, both), (angles, "finest", 3, ["AABB"])):
             with (self.subTest(path=os.path.basename(path), quality=quality, most=most),
                   mock.patch.dict(bake.RAYS, dict.fromkeys(bake.RAYS, 1)),
-                  mock.patch.object(unwrap, "MOST_OUTLINES", most), mock.patch.object(unwrap, "_repack", note)):
+                  mock.patch.object(unwrap, "MOST_OUTLINES", most), mock.patch.object(unwrap, "_repack", note),
+                  mock.patch.object(unwrap, "straighten", return_value=None)):          # it would ask a second time
                 tried.clear()
                 self.bake(path, quality=quality)
                 self.assertEqual(tried, want)

@@ -309,6 +309,23 @@ def _new_layout(model, shape, settings, reason):
         bpy.data.meshes.remove(copy.data)
         raise Stop("model.too-many-pieces", "this model falls into too many pieces for maps of this size",
                    "choose a larger size")
+    straight = unwrap.straighten(shape, flat, size, gap)
+    flat, shared, pieces = _packed(shape, copy, flat, pieces, gap, settings)
+    if straight is not None:        # compared at the end, since the empty boxes may have been filled by others
+        straight, again, parts = _packed(shape, copy, straight, int(shape.pieces(straight)[0].max()) + 1, gap, settings)
+        if again <= shared and unwrap.used(straight) >= unwrap.MORE ** 2 * unwrap.used(flat):
+            flat, shared, pieces = straight, again, parts
+    bpy.data.meshes.remove(copy.data)       # the bake has an object of its own
+    places = shape.every(flat) * (1, -1) + (0, 1)       # glTF counts from the top
+    places = np.split(places, np.cumsum([len(part.corners) for part in model.parts])[:-1])
+    return flat, places, gap, {"pieces": pieces, "layout": "new", "shared_pixels": shared, "reason": reason, "gap": gap}
+
+
+def _packed(shape, copy, flat, pieces, gap, settings):
+    """The same with its pieces set closer where that helps, the pixels that are shared, and the number of pieces."""
+    import bake
+    import unwrap
+    size = settings["size"]
     # no two pieces should share a pixel now, but the reply tells what is and not what should be
     shared = bake.shared_pixels(flat, size)
     # outlines can take many seconds, so only the slowest quality waits for them
@@ -317,10 +334,7 @@ def _new_layout(model, shape, settings, reason):
         again = bake.shared_pixels(fuller, size)
         if again <= shared:         # the pieces are counted again, and not trusted to be the same
             flat, shared, pieces = fuller, again, int(shape.pieces(fuller)[0].max()) + 1
-    bpy.data.meshes.remove(copy.data)       # the bake has an object of its own
-    places = shape.every(flat) * (1, -1) + (0, 1)       # glTF counts from the top
-    places = np.split(places, np.cumsum([len(part.corners) for part in model.parts])[:-1])
-    return flat, places, gap, {"pieces": pieces, "layout": "new", "shared_pixels": shared, "reason": reason, "gap": gap}
+    return flat, shared, pieces
 
 
 def _for_the_shade(model, shape, settings, share, vet):

@@ -23,6 +23,8 @@ TOUCH = 2e-6
 MOST_NEAR = 30_000_000
 NEAR_AT_ONCE = 250_000      # About so many at a time: all would take gigabytes. What one triangle meets is not split.
 MOST_OVER = 1_000_000       # pairs that lie on each other and are cut, 4 seconds: a stack of 1,400 has as many
+HOLLOW = 0.4                # of its box: a piece that fills less is cut where it bends, if that makes room
+MORE = 1.1                  # times as many pixels in each direction, for all surfaces: less is not worth the seams
 MOST_OUTLINES = 256         # pieces that are packed by their outline: the more there are, the less that wins
 
 
@@ -368,10 +370,10 @@ def _batches(sizes, most):
         yield start, len(sizes)
 
 
-def _pack(flat, label, size, gap):
-    """Turn each piece to its smallest box and set the boxes in rows. The gap is exact, in pixels of the picture."""
+def _turn(flat, label):
+    """Turn each piece to its smallest box. Returns the places, the boxes, their lower left corners and the angles."""
     count = label.max() + 1
-    best = np.full(count, np.inf)
+    best, angles = np.full(count, np.inf), np.zeros(count)
     turned, boxes, lows = flat.copy(), np.zeros((count, 2)), np.zeros((count, 2))
     for degrees in range(0, 90, 3):
         for extra in (0, 90):
@@ -381,7 +383,13 @@ def _pack(flat, label, size, gap):
             box = high - low
             better = (box.prod(1) < best * (1 - 1e-9)) & (box[:, 0] >= box[:, 1])
             best[better], boxes[better], lows[better] = box.prod(1)[better], box[better], low[better]
-            turned[better[label]] = spun[better[label]]
+            turned[better[label]], angles[better] = spun[better[label]], angle
+    return turned, boxes, lows, angles
+
+
+def _pack(flat, label, size, gap):
+    """Turn each piece to its smallest box and set the boxes in rows. The gap is exact, in pixels of the picture."""
+    turned, boxes, lows, _ = _turn(flat, label)
     order = np.lexsort((-boxes[:, 0], -boxes[:, 1]))
     tightest = _fit(boxes[order], size, 1)
     if tightest is None:
@@ -391,10 +399,86 @@ def _pack(flat, label, size, gap):
         found = _fit(boxes[order], size, space)
         if found and found[0] >= 0.7 * tightest[0]:
             break
-    scale, places = found
+    return _set(turned, label, lows, order, *found) / size, space
+
+
+def _set(flat, label, lows, order, scale, places):
+    """Put the pieces, whose boxes begin at lows, at these places, which are in this order."""
     spot = np.empty_like(places)
     spot[order] = places
-    return ((turned - lows[label][:, None]) * scale + spot[label][:, None]) / size, space
+    return (flat - lows[label][:, None]) * scale + spot[label][:, None]
+
+
+def straighten(shape, flat, size, gap):
+    """Cut long bent pieces, as frames and rims are, which leave their box nearly empty, and pack once more.
+
+    flat and gap are what lay_out returned. Returns the new places, or None where that does not give all surfaces MORE
+    times as many pixels in each direction. A piece is cut where it turns from one side of its box to the next. All are
+    looked at together, so a thousand window frames take as long as one of as many triangles: at most nine calls of
+    _turn, none of which sees more than the whole model."""
+    label, pairs = shape.pieces(flat)
+    flat, before, seen = flat * size, label.max(), 0            # from here on in pixels
+    for _ in range(3):          # the parts of a strip with several bends can be bent themselves
+        low, high = _boxes(flat, label)
+        room, area = (high - low).prod(1), np.bincount(label, _areas(flat))
+        waste = np.where(area < HOLLOW * room, room - area, 0)
+        waste[:seen] = 0
+        # Those that waste least stay whole, in each round up to a tenth of the surface in all. Pieces that
+        # are equal up to a rounding go the same way.
+        rising = np.append(np.sort(waste), np.inf)
+        hollow = waste > 0.99 * rising[np.searchsorted(np.cumsum(rising), area.sum() / 10)]
+        mine = np.flatnonzero(hollow[label])
+        if not len(mine):
+            break
+        own, whole, beside = flat[mine], label[mine], np.searchsorted(mine, pairs[hollow[label[pairs[:, 0]]]])
+        part, angle, least = whole.copy(), np.zeros(len(mine)), (high - low + gap).prod(1)
+        for count in (4, 8, 16):
+            cut, whose = _sides(own, whole, beside, area, count)
+            _, boxes, _, angles = _turn(own, cut)
+            takes = np.bincount(whose, (boxes + gap).prod(1), len(room))            # of the picture, as least
+            better = takes < 0.6 * least            # each part more is a seam more, and has to be worth it
+            least[better] = takes[better]
+            good = better[whole]
+            part[good], angle[good] = len(room) + count * len(mine) + cut[good], angles[cut[good]]
+        (x, y), right, up = np.moveaxis(own, 2, 0), np.cos(angle)[:, None], np.sin(angle)[:, None]
+        flat[mine] = np.stack((x * right - y * up, x * up + y * right), 2)
+        label[mine] = part
+        names, label = np.unique(label, return_inverse=True)
+        seen = np.searchsorted(names, len(room))            # the parts come after these
+        pairs = pairs[label[pairs[:, 0]] == label[pairs[:, 1]]]
+    if label.max() == before:
+        return None
+    low, high = _boxes(flat, label)
+    wide, tall = (high - low).round(6).T            # so that equal ones keep their order on every system
+    order = np.lexsort((-wide, -tall))
+    found = _fit((high - low)[order], size, gap)
+    return _set(flat, label, low, order, *found) / size if found and found[0] >= MORE else None
+
+
+def _sides(flat, label, pairs, area, count):
+    """Part each piece by the nearest of so many lines around it. area is that of the pieces.
+
+    Returns the part of each triangle and the piece of each part."""
+    line, nearest = np.zeros(len(flat), np.int64), np.full(len(flat), np.inf)
+    for k in range(count):          # one after the other, for all together would take much memory
+        reach = flat @ (math.cos(2 * math.pi * k / count), math.sin(2 * math.pi * k / count))
+        edge = np.full(len(area), -np.inf)
+        np.maximum.at(edge, label, reach.max(1))
+        # the middle between the nearest and the farthest corner: along a straight stretch both triangles have the same
+        away = (edge[label] - (reach.min(1) + reach.max(1)) / 2).round(6)
+        line[away < nearest] = k
+        np.minimum(nearest, away, out=nearest)
+    for _ in range(2):
+        part = _groups(len(flat), pairs[line[pairs[:, 0]] == line[pairs[:, 1]]])
+        whose, goes = np.zeros((2, part.max() + 1), np.int64)
+        whose[part], goes[part] = label, line
+        # the end of a strip is nearer to the line across it: what is so small goes with what is beside it
+        small = (np.bincount(part, _areas(flat)) < area[whose] / 30)[part]
+        for one, two in (pairs.T, pairs.T[::-1]):
+            meet = small[one] & ~small[two]
+            goes[part[one[meet]]] = line[two[meet]]
+        line = goes[part]
+    return part, whose
 
 
 def _fit(boxes, size, gap):

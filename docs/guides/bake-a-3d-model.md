@@ -115,6 +115,9 @@ since their pixels are seen larger: twice as many up to 1448 pixels, and four ti
   gives the colour and the other values, and all of them show it. It is refused if a part has no layout, if a corner
   lies outside the picture, or if the surfaces of the layout add up to more than 16 times the picture.
 - `--layout new` always makes a new one.
+- In a new layout, long bent pieces such as window frames, rims and cornices are cut into straighter parts, since each
+  would keep a large square of the map empty. That is done only if every surface then gets at least a tenth more pixels
+  in each direction.
 - `--gap` is the room between two pieces of a new layout, 16 pixels if nothing is said. It gets smaller where it would
   take too much room from the pieces, as with very many pieces or small maps. The margin drawn around each piece is half
   of it, at least one pixel, with a kept layout as well.
