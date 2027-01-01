@@ -2,6 +2,7 @@
 import base64
 import collections
 import copy
+import functools
 import itertools
 import json
 import os
@@ -219,7 +220,7 @@ class Model:
         if path == "translation":
             return np.linalg.norm((rows - stored) @ above[:3, :3].T, axis=1).max() > STILL_MOVE * size
         if path == "scale":
-            return abs(rows - stored).max() > STILL_SCALE * abs(stored).max()
+            return (abs(rows - stored) > STILL_SCALE * abs(stored)).any()       # a thin side can shrink by itself
         rows /= np.maximum(np.linalg.norm(rows, axis=1, keepdims=True), 1e-300)
         # q and -q are the same turn. An arccos would lose a tenth of a degree in the rounding of the file.
         off = np.minimum(*(np.linalg.norm(rows - way * rows[0], axis=1) for way in (1, -1)))
@@ -314,15 +315,9 @@ class Model:
         return rows if rows.shape[1] == 4 else None
 
     def changes(self, number):
-        """What the movements of the file change in the material of this number, such as normalTexture/scale."""
-        start, found = f"/materials/{number}/", set()
-        for movement in self.json.get("animations", []):
-            for channel in movement.get("channels", []):
-                extensions = channel.get("target", {}).get("extensions", {})
-                pointer = extensions.get("KHR_animation_pointer", {}).get("pointer")
-                if pointer and pointer.startswith(start):
-                    found.add(pointer[len(start):])
-        return found
+        """What a movement, a graph of clicks or an extension goes on changing in the material of this number, such as
+        normalTexture/scale, or "" where a path names all of it. None is the number of a part that names no material."""
+        return set() if number is None else self._paths.get(str(number), set()) | self._paths.get("", set())
 
     def _told(self):
         """All of the file that can hold a path to one of its things, such as /materials/3/emissiveFactor, as text."""
@@ -331,13 +326,15 @@ class Model:
                    if "extensions" in holder]       # not their lists: no path is in there, and parts can be many
         return json.dumps(places)
 
-    def _pointed(self, value=""):
-        """The numbers of the materials that a movement, a graph of clicks or an extension names in a path.
+    @functools.cached_property
+    def _paths(self):
+        """What the paths of the file name in each material, by the number of the material as text.
 
-        Each goes on changing just that material. A graph can hold {a name} there and fill the number in later, so then
-        it may be any. With value, such as /emissiveFactor, only a path to that value counts."""
-        found = set(re.findall(r'/materials/(?:(\d+)|\{[^/"]*)' + value, self._told()))       # "" for {a name}
-        return {number for number in range(len(self.json["materials"])) if "" in found or str(number) in found}
+        A graph can hold {a name} there and fill the number in later. Then it may be any, and the number is ""."""
+        paths = collections.defaultdict(set)
+        for number, value in re.findall(r'/materials/(?:(\d+)|\{[^/"]*)/?([\w/{}]*)', self._told()):
+            paths[number].add(value)
+        return paths
 
     def lamp(self, part):
         """How the glow of a part is shared out between its map and its material: (light, factor, power).
@@ -345,7 +342,7 @@ class Model:
         light is what the picture is multiplied by in the map. factor and power are the colour and the strength that the
         material has afterwards, each None if it stays as it is."""
         matter, moved = self.matter(part), self.changes(part.primitive.get("material"))
-        # A movement goes on setting the material's own values, so they may not be in the map as well.
+        # A movement or a click goes on setting the material's own values, so they may not be in the map as well.
         if any(name.startswith(("emissiveFactor", f"extensions/{LAMP}/")) for name in moved):
             return (1, 1, 1), None, None
         if not any(matter.light):
@@ -553,7 +550,7 @@ class Model:
                 model["images"].append({"mimeType": "image/png", "bufferView": self._add(content)})
                 model["textures"].append({"source": len(model["images"]) - 1, "sampler": len(model["samplers"]) - 1})
         look, pack, *others = new
-        # A part that has had no bumps so far has directions that nobody has read, so they may be broken.
+        # A part that has had no bumps so far gets flat ones. Nobody has read its directions, so they may be broken.
         unread = [merge and bumps is not None and part.primitive.get("material") not in stays[0]
                   and self.matter(part).bumps is None for part in self.parts]
         layers, again = self._dress(look, pack, kept, *others, stays, merge, occlusion)
@@ -568,7 +565,7 @@ class Model:
         known = all(_known(name) for name in model.get("extensionsUsed", []))
         if known:
             if merge and "/primitives" not in self._told():     # a path can name a part by its place, or count them
-                old |= self._join_parts()
+                old |= self._join_parts({id(part.primitive) for part, flat in zip(self.parts, unread) if flat})
             used = set(_accessors(model))
             for number in old - used:       # nothing uses the old lists any more; an entry without data keeps the numbers of the others
                 for key in ("bufferView", "byteOffset", "sparse"):
@@ -581,12 +578,11 @@ class Model:
         """What _paint is to put into each shown material, by its number, or None for the parts that name none.
 
         This is asked for all of them before the first is painted, since painting overwrites what it reads."""
-        new, later = {}, self._pointed("/emissiveFactor") if merge else ()
+        new = {}
         for number, part in {part.primitive.get("material"): part for part in self.parts}.items():
             bumpy = bumps is not None and number not in stays[0] and (merge or self.matter(part).bumps is not None)
             lamp = self.lamp(part) if glow is not None and number not in stays[1] else None
-            # Black in the map, so its strength would change nothing. But a lamp that a click turns on would stay dark.
-            if merge and lamp and not any(lamp[0]) and number not in later:
+            if merge and lamp and not any(lamp[0]):     # black in the map, so its strength would change nothing
                 lamp = (1, 1, 1), (1, 1, 1), None if self.matter(part).power is None else 1
             new[number] = look, pack, bumps if bumpy else None, (glow, *lamp) if lamp else None
         return new
@@ -630,6 +626,7 @@ class Model:
                 moved[choice["material"]] = _moving(materials[choice["material"]], look)
             else:
                 moved[number] = _moving(materials[number], look)
+        self._move_copies()
         if pack is not None:
             return self._settle({} if kept else moved)      # what uses a kept first layout still finds it there
         layers = {old: new for new, old in enumerate(sorted({_layer(info) for infos in moved.values() for info in infos}), 1)}
@@ -646,11 +643,11 @@ class Model:
         are left, and in what those of one kind differ, in words. Solid, cut out, see-through and glass are kinds that
         nobody expects in one material, so nothing is said of those."""
         model = self.json
-        materials, first, into, kinds, pointed = model["materials"], {}, {}, {}, self._pointed()
+        materials, first, into, kinds = model["materials"], {}, {}, {}
         for number in sorted(shown):
             material = materials[number]
             rest = _rest(material)
-            if number in pointed:       # the movement or the click may change no other part
+            if self.changes(number):        # the movement or the click may change no other part
                 rest |= {("a movement or a click", number)}
             into[number] = first.setdefault(rest, number)
             if into[number] == number:
@@ -660,7 +657,7 @@ class Model:
                 materials[into[number]]["name"] = "baked"
         # An extension that is not known here may name a material by its number, as a path does. Then no number may
         # change, and the materials that nothing uses any more stay in the list.
-        fixed = pointed or not all(_known(name) for name in model.get("extensionsUsed", []))
+        fixed = self._paths or not all(_known(name) for name in model.get("extensionsUsed", []))
         left = [number for number in range(len(materials)) if fixed or into.get(number, number) == number]
         now = {number: place for place, number in enumerate(left)}
         for primitive in (primitive for mesh in model["meshes"] for primitive in mesh["primitives"]):
@@ -712,6 +709,20 @@ class Model:
             self.json["materials"].append(copy.deepcopy(before[number]))
             copies[number, kind] = len(self.json["materials"]) - 1
         return copies[number, kind]
+
+    def _move_copies(self):
+        """Let what moves a material move its copies too: a movement names it by its number, and they have their own."""
+        copies, kind = collections.defaultdict(list), "KHR_animation_pointer"
+        for (number, _), new in self.__dict__.get("copies", {}).items():
+            copies[f"/materials/{number}"].append(f"/materials/{new}")
+        for channels in (movement.get("channels") or [] for movement in self.json.get("animations") or []):
+            for channel in channels[:]:
+                extensions = (channel.get("target") or {}).get("extensions") or {}
+                path = str((extensions.get(kind) or {}).get("pointer"))
+                named = re.match("/materials/[0-9]+", path)
+                for new in copies[named[0]] if named else ():
+                    channels.append(copy.deepcopy(channel))
+                    channels[-1]["target"]["extensions"][kind]["pointer"] = new + path[named.end():]
 
     def _rewrite(self, part, spots, layers, again, kept=False, baked=False, tangents=None):
         """Give one primitive its new places. A point on a cut gets one copy for each side.
@@ -775,18 +786,24 @@ class Model:
         primitive.pop("mode", None)
         return old
 
-    def _join_parts(self):
+    def _join_parts(self, flat):
         """Make one part of those that follow each other in a mesh and differ in nothing but their points.
 
         Only the plain case: solid parts of one material, whose lists are of the same kinds, and nothing else is said of
-        them. So the same triangles are drawn in the same order. Returns the numbers of the lists that are left over."""
+        them. So the same triangles are drawn in the same order. flat holds the ids of the parts whose bumps are flat.
+        Returns the numbers of the lists that are left over."""
         lists, views, old = self.json["accessors"], self.json["bufferViews"], set()
         baked = {id(part.primitive) for part in self.parts}
 
         def kind(primitive):        # equal for parts that can be one, and else a number of its own
             if id(primitive) in baked and primitive.keys() == {"attributes", "indices", "material"}:
                 material = self.json["materials"][primitive["material"]]
-                if (material.get("alphaMode") or "OPAQUE") == "OPAQUE" and GLASS not in material.get("extensions", {}):
+                # A viewer makes the directions for bumps and for brushed metal where the file has none. In one part it
+                # would mix those on both sides of a seam.
+                ready = ("TANGENT" in primitive["attributes"] or id(primitive) in flat
+                         or not re.search("[nN]ormalTexture|anisotropy", json.dumps(material)))
+                glass = GLASS in material.get("extensions", {})
+                if (material.get("alphaMode") or "OPAQUE") == "OPAQUE" and not glass and ready:
                     own = {"bufferView": 0, "count": 0, "name": "", "max": 0}       # what may differ in a list
                     return primitive["material"], {
                         name: {"normalized": False, **lists[number], **own, "min": "min" in lists[number]}

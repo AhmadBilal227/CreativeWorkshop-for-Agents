@@ -15,6 +15,7 @@ import sys
 import tempfile
 import unittest
 import warnings
+import weakref
 import zipfile
 import zlib
 from types import SimpleNamespace
@@ -530,8 +531,10 @@ class BakeTests(test_adapter.UnwrapTests):
                 ("a stretch", False, "scale", [[1, 1, 1], [1, 1.0009, 1]], {}),
                 ("a stretch", True, "scale", [[1, 1, 1], [1, 1.0011, 1]], {}),
                 ("a shrink", True, "scale", [[1, 1, 1], [1, 0.9989, 1]], {}),
-                ("a stretch of a large part", False, "scale", [[20, 1, 1], [20, 1.019, 1]], {}, {"scale": [20, 1, 1]}),
-                ("a stretch of a large part", True, "scale", [[20, 1, 1], [20, 1.021, 1]], {}, {"scale": [20, 1, 1]}),
+                ("a stretch of a long side", False, "scale", [[20, 1, 1], [20.019, 1, 1]], {}, {"scale": [20, 1, 1]}),
+                ("a stretch of a long side", True, "scale", [[20, 1, 1], [20.021, 1, 1]], {}, {"scale": [20, 1, 1]}),
+                ("a shrink of a thin side", True, "scale", [[1, 5e-4, 1], [1, 1e-4, 1]], {}, {"scale": [1, 5e-4, 1]}),
+                ("a side that stays pressed flat", False, "scale", [[1, 0, 1]] * 2, {}, {"scale": [1, 0, 1]}),
                 ("a curve that stays", False, "translation", [still, [0.5, 0, 0], still] * 2, cubic,
                  {"translation": [0.5, 0, 0]}),
                 ("a curve with a slope before the first key", False, "translation", [up] + [still] * 5, cubic),
@@ -1027,6 +1030,62 @@ class BakeTests(test_adapter.UnwrapTests):
                 self.assertEqual([part["material"] for part in points], [None] * 3)
                 self.assertEqual(after["materials"][want.index("unused")], skins[3])
 
+    def test_every_path_to_a_material_counts_as_a_change_of_it(self):
+        import glb
+        model = glb.Model(self.scene(
+            (self.LEFT, {}), nodes=[{"mesh": 0, "extensions": {"ACME_button": {"all": "/materials/2"}}}],
+            animations=[{"channels": [{"target": self._pointer("/materials/1/normalTexture/scale")}], "samplers": []}],
+            extensions={"KHR_interactivity": {"one": "/materials/1/emissiveFactor", "any": "/materials/{n}/alphaCutoff",
+                                              "two": "/materials/3/emissiveFactor /materials/4/normalTexture"}}))
+        self.assertEqual([model.changes(number) for number in (None, 0, 1, 2, 3, 4, 12)], [
+            set(), {"alphaCutoff"}, {"alphaCutoff", "normalTexture/scale", "emissiveFactor"}, {"alphaCutoff", ""},
+            {"alphaCutoff", "emissiveFactor"}, {"alphaCutoff", "normalTexture"}, {"alphaCutoff"}])
+
+    def test_a_lamp_that_a_click_turns_on_shows_its_picture(self):
+        square = np.reshape(plate(0), (-1, 3))[:, [0, 2]]
+        lamp = {"emissiveTexture": {"index": 0}}        # dark, since the format says so of a factor that is not there
+        path = self.scene((plate(0), lamp, {"TEXCOORD_0": square}), **self.inside(self.halves("red", "blue")),
+                          extensions={"KHR_interactivity": {"path": "/materials/0/emissiveFactor"}})
+        result = self.bake(path, layout="keep", materials="merge")
+        glow = self.maps(result)["emissive"]
+        self.assertEqual([glow[64, 20].tolist(), glow[64, 108].tolist()], [[255, 0, 0], [0, 0, 255]])
+        [skin] = read_glb(result["mesh"]["path"])[0]["materials"]
+        self.assertEqual(sorted(self.rest(skin)), ["emissiveTexture"])      # the click sets the colour
+
+    def test_a_copied_material_moves_as_well(self):
+        import glb
+        looks, place = glb.VARIANTS, "emissiveTexture/extensions/KHR_texture_transform/offset"
+        skins = [{"name": name, "emissiveTexture": {"index": 0}} for name in ("scrolls", "pulses", "stays")]
+        with open(self.scene(*((self.LEFT, skin, {"TEXCOORD_0": self.SPOTS}) for skin in skins),
+                             **self.inside(png("red"))), encoding="utf-8") as f:
+            source = json.load(f)
+        parts = [mesh["primitives"] for mesh in source["meshes"]]
+        parts[0][0]["extensions"] = {looks: {"mappings": [{"material": 1, "variants": [0]}]}}
+        parts[2].append({"attributes": dict(parts[2][0]["attributes"]), "mode": 1, "material": 1})
+        parts[2].append({"attributes": dict(parts[2][0]["attributes"]), "mode": 1, "material": 2})
+        source["extensions"] = {looks: {"variants": [{"name": "a"}]}}
+        others = [self._pointer(f"/materials/0/{place}"), self._pointer("/materials/12/emissiveFactor"),
+                  self._pointer("/nodes/0/scale"), {"node": 0, "path": "scale"}, {"extensions": None}, None]
+        targets = [self._pointer("/materials/1/emissiveFactor"), self._pointer(f"/materials/1/{place}"), *others]
+        source["animations"] = [{"samplers": [], "channels": [{"sampler": n, "target": target}
+                                                              for n, target in enumerate(targets)]}]
+        for more in ({}, {"merge": True}, {"packed": None}):
+            with self.subTest(more=more):
+                after, *_ = self.written(glb.Model(self.save("moves.gltf", json.dumps(source))), **more)
+                [part], _, [_, line, still] = (mesh["primitives"] for mesh in after["meshes"])
+                [choice] = part["extensions"][looks]["mappings"]
+                copied = [holder["material"] for holder in (choice, line)]
+                self.assertEqual([after["materials"][number]["name"] for number in (*copied, still["material"])],
+                                 ["pulses", "pulses", "stays"])
+                self.assertEqual(len({0, 1, 2, *copied}), 5)
+                channels = after["animations"][0]["channels"]
+                self.assertEqual(channels[:8], source["animations"][0]["channels"])
+                self.assertEqual(
+                    sorted((channel["target"]["extensions"]["KHR_animation_pointer"]["pointer"], channel["sampler"])
+                           for channel in channels[8:]),
+                    sorted((f"/materials/{number}/{path}", n) for number in copied
+                           for n, path in enumerate(("emissiveFactor", place))))
+
     def test_what_a_click_or_a_component_changes_is_not_merged(self):
         import glb
 
@@ -1057,8 +1116,9 @@ class BakeTests(test_adapter.UnwrapTests):
                 after, *_ = self.written(model, bumps=png((128, 128, 255)), glow=png("yellow"), merge=True)
                 self.assertEqual(self.left, left)
                 self.assertEqual([mesh["primitives"][0]["material"] for mesh in after["meshes"]], used)
-                if "lamp" in name:      # under a black picture it would stay dark
-                    self.assertEqual(self.rest(after["materials"][1]), {"normalTexture": {"index": 2}, **dark})
+                if "lamp" in name:      # what the click sets is not in the picture, and the strength stays
+                    self.assertEqual(self.rest(after["materials"][1]),
+                                     {"normalTexture": {"index": 2}, "emissiveTexture": {"index": 3}, **dark})
         for name, holder in (("at a mesh", lambda mesh: mesh), ("at a part", lambda mesh: mesh["primitives"][0])):
             with self.subTest(name=name):
                 model = glb.Model(self.scene(*three))
@@ -1155,6 +1215,16 @@ class BakeTests(test_adapter.UnwrapTests):
                          {*part["attributes"].values(), part["indices"]})
         self.assertEqual(len(after["bufferViews"]), len(part["attributes"]) + 1 + len(after["images"]))
 
+    def test_parts_with_flat_bumps_need_no_directions_to_be_joined(self):
+        bent, up = {"normalTexture": {"index": 0}}, {"NORMAL": [(0, 0, 1)] * 3}
+        rows = np.tile([1.0, 0, 0, 1], (1, 3, 1))
+        for tangents, count in ((None, 2), ([False] * 4, 2), ([rows] * 4, 1)):
+            with self.subTest(tangents=tangents):
+                model = self.one_mesh((bent, up), ({}, up), ({}, up), ({}, up))()
+                after, *_ = self.written(model, bumps=png("green"), merge=True, tangents=tangents)
+                self.assertEqual(len(after["meshes"][0]["primitives"]), count)
+                self.assertEqual(self.left, (1, []))
+
     def test_joined_parts_count_in_four_bytes_when_they_have_to(self):
         # no corner may have the number 65535 in two bytes, so 65,536 points are too many; mode 5 is a strip
         for counts, mode, kind in (((65532, 3), 4, 5123), ((65532, 4), 5, 5125), ((3, 65538), 4, 5125)):
@@ -1205,6 +1275,9 @@ class BakeTests(test_adapter.UnwrapTests):
         plain, cut, sides = skins({}, {}), {"alphaMode": "MASK"}, {"doubleSided": True}
         clear, glass = {"alphaMode": "BLEND"}, {"extensions": {"KHR_materials_transmission": {}}}
         number, bones = {"_NUMBER": [1, 2, 3]}, {"JOINTS_0": [(0, 1, 2, 3)] * 3}
+        bent, ways = {"normalTexture": {"index": 0}}, {"NORMAL": [(0, 0, 1)] * 3, "TANGENT": [(1, 0, 0, 1)] * 3}
+        coat = {"extensions": {"KHR_materials_clearcoat": {"clearcoatNormalTexture": {"index": 0}}}}
+        brushed = {"extensions": {"KHR_materials_anisotropy": {"anisotropyStrength": 1}}}
         for name, count, parts, change, more in (
                 ("plain", 1, plain, None, {}), ("without materials", 1, skins(None, None), None, {}),
                 ("a null for solid", 1, skins({"alphaMode": None}, {}), None, {}),
@@ -1219,6 +1292,11 @@ class BakeTests(test_adapter.UnwrapTests):
                 ("see-through", 2, skins(clear, clear), None, {}), ("cut out", 2, skins(cut, cut), None, {}),
                 ("glass", 2, skins(glass, glass), None, {}), ("two materials", 2, skins({}, sides), None, {}),
                 ("another part between", 3, skins({}, sides, {}), None, {}), ("lines between", 3, plain, lines, {}),
+                # a viewer makes the directions that are not there, and would mix them across the seam
+                ("bumps without directions", 2, skins(bent, bent), None, {}),
+                ("bumps with directions", 1, skins(bent, bent, **ways), None, {}),
+                ("a clear coat with bumps", 2, skins(coat, coat), None, {}),
+                ("brushed metal", 2, skins(brushed, brushed), None, {}),
                 ("a shape key", 2, plain, shape, {}), ("notes", 2, plain, last(extras={"a": 1}), {}),
                 ("an extension", 2, plain, last(extensions={"KHR_thing": {}}), {}),
                 ("an extension of the mesh", 2, plain,
@@ -2006,7 +2084,7 @@ class BakeTests(test_adapter.UnwrapTests):
         said = ("a part of this model gets {} times fewer pixels in the maps than its own colour picture has for "
                 "it, so fine detail is lost; ")
         choose = said + "choose the size {} to keep most of it"
-        never = said + "the size 4096 keeps more of it, but not all"
+        never = said + "the size 8192 keeps more of it, but not all"
         other = self.core(baseColorTexture={"index": 0, "texCoord": 1})
         cases = {
             "64 times": ((1024, 1024), colour, one, {}, choose.format("about 64", 2048)),
@@ -2026,7 +2104,7 @@ class BakeTests(test_adapter.UnwrapTests):
                 path = self.scene((plate(0), skin, layers), **self.inside(png("white", size)))
                 self.assertEqual(self.warned(path, **settings), [want] if want else [])
         # a picture that repeats shows its pixels again and again; one that stops at its edge has none beyond it
-        tiled = (plate(0), colour, {"TEXCOORD_0": square * 16 - 4})
+        tiled = (plate(0), colour, {"TEXCOORD_0": square * 32 - 8})
         for name, sampler, want in (("repeats", {}, never), ("stops", {"wrapS": 33071, "wrapT": 33071}, choose)):
             with self.subTest(name=name):
                 inside = {**self.inside(png("white", (1024, 1024))), "samplers": [sampler]}
@@ -2049,11 +2127,12 @@ class BakeTests(test_adapter.UnwrapTests):
         # pairs of the pixels that a part has now and its share of the maps
         for size, parts, want in ((1024, [], None), (1024, [(0.0, 0.5)], None), (1024, [(2 ** 24, 0.5)], "size 4096"),
                                   (2048, [(2 ** 24, 0.5)], "size 4096"), (4096, [(2 ** 24, 0.5)], None),
-                                  (4096, [(2 ** 26, 0.5)], "even the largest size loses some of it"),
-                                  (2048, [(2 ** 26, 0.5)], "4096 keeps more of it, but not all"),
+                                  (2048, [(2 ** 26, 0.5)], "size 8192"), (4096, [(2 ** 26, 0.5)], "size 8192"),
+                                  (4096, [(2 ** 28, 0.5)], "8192 keeps more of it, but not all"),
+                                  (8192, [(2 ** 28, 0.5)], "even the largest size loses some of it"),
                                   # a part without room has one pixel at most, and no size mends that
                                   (1024, [(100.0, 0.0)], "about 100 times"),
-                                  (1024, [(100.0, 0.0)], "4096 keeps more of it, but not all"),
+                                  (1024, [(100.0, 0.0)], "8192 keeps more of it, but not all"),
                                   (1024, [(1000.0, 0.0)], "about 1000 times"),
                                   (1024, [(1001.0, 0.0)], "more than 1000 times"),
                                   (1024, [(1e60, 0.5)], "more than 1000 times")):
@@ -2360,6 +2439,46 @@ class BakeTests(test_adapter.UnwrapTests):
             with self.subTest(turn=turn):
                 self.assertEqual((times[63, 64], bake.around(whole, 128, bake.BESIDE).min()), (0, 1))
 
+    def test_the_pixels_of_a_large_triangle_come_in_portions(self):
+        adapter._load_blender()
+        import bake
+        import unwrap
+        spots = np.random.default_rng(3).random((40, 3, 2)) * 60
+        whole, parts = (list(unwrap._cover(spots, *most)) for most in ((), (50,)))
+        self.assertEqual(len(whole), 1)
+        self.assertGreater(len(parts), len(whole[0][0]) // 110)         # a portion ends with a whole row of a triangle
+        self.assertLessEqual(max(len(number) for number, _, _ in parts), 50 + 60)
+        for one, other in zip(whole[0], map(np.concatenate, zip(*parts))):
+            np.testing.assert_array_equal(one, other)
+        # two triangles of two million pixels each; what lies on their common side belongs to nobody
+        found = [len(number) for number, _, _ in bake._cover(self.cells(1, 0, 128) * 2048 - 0.5)]
+        self.assertEqual(sum(found), 2048 * 2047)
+        self.assertLessEqual(max(found), 1_000_000 + 2048)
+
+    def test_pixels_that_look_different_are_counted_in_turns_where_all_at_once_take_too_much_memory(self):
+        adapter._load_blender()
+        import bake
+        whole, seen, parts = bake._apart, [], []
+
+        def turn(rows, spots, chosen, size):
+            seen.append((len(rows), int(chosen.sum())))
+            return whole(rows, spots, chosen, size)
+        # Three pairs of sheets. One pair differs in the material, one in two numbers of the tint, one in nothing.
+        smooth, white = self.core(roughnessFactor=0.2), (1, 1, 1, 1)
+        for n, (skin, tint) in enumerate((({}, white), (smooth, white), ({}, white), ({}, (0.5, 0.25, 1, 1)),
+                                          ({}, white), ({}, white))):
+            spots = self.cells(1, 4 + 40 * (n // 2), 34 + 40 * (n // 2))
+            parts.append(self.sheet(spots, n, skin, COLOR_0=np.tile(tint, (6, 1))))
+        # what is found is not looked at again, and when all is found, the last number is not asked
+        for some, held, turns in ((parts, bake.MOST_HELD, [(3, 2700)]), (parts, 5400, [(2, 2700), (1, 900)]),
+                                  (parts, 1, [(1, 2700), (1, 1800), (1, 900)]), (parts[:4], 1, [(1, 1800), (1, 900)])):
+            with self.subTest(turns=turns), mock.patch.object(bake, "MOST_HELD", held), \
+                    mock.patch.object(bake, "_apart", turn):
+                del seen[:]
+                self.assertEqual(self.own(self.scene(*some))[1],
+                                 "1800 pixels are used by surfaces that look different there")
+                self.assertEqual(seen, turns)
+
     @shaded
     def test_counting_pixels_takes_no_more_time_than_it_has_to(self):
         adapter._load_blender()
@@ -2373,9 +2492,9 @@ class BakeTests(test_adapter.UnwrapTests):
         for _, x, y in real(thin * 128 - 0.5):
             np.add.at(want, (127 - y, x), 1)
 
-        def counted(spots):
+        def counted(spots, *most):
             rows.append(np.ptp(spots[:, :, 1], 1).sum())
-            return real(spots)
+            return real(spots, *most)
         with mock.patch.object(unwrap, "_cover", counted):
             np.testing.assert_array_equal(bake.covers(thin, 128), want)
         self.assertLess(sum(rows), 400 * 0.01 * 128)
@@ -2956,8 +3075,28 @@ class BakeTests(test_adapter.UnwrapTests):
     def test_the_largest_maps_get_no_advice_to_choose_larger_ones(self):
         adapter._load_blender()
         said = "1 piece, 50.0% of the surface, is too small for a pixel of the maps and may show the colour around"
-        for size, want in ((4095, said + "; choose a larger size"), (4096, said)):
+        for size, want in ((8191, said + "; choose a larger size"), (8192, said)):
             self.assertEqual(adapter._too_small(1, 0.5, size), want)
+
+    def test_the_largest_maps_come_with_their_price(self):
+        adapter._load_blender()
+        import bake
+
+        def picture(side):          # only the first bytes say how large it is
+            return self.inside(b"\x89PNG\r\n\x1a\n" + struct.pack(">I4sII", 13, b"IHDR", side, side))["images"][0]
+        four, old, odd = [picture(8192)] * 4, picture(4096), {"uri": "data:image/png;base64,AAAA"}
+        said = ("the pictures of this model take about {} GB of graphics memory in a viewer; phones and many browsers "
+                "do not have that, so choose the size {} for them")
+        for name, size, images, want in (("four maps", 8192, four, "1.4"), ("two maps", 8192, four[:2], "0.7"),
+                                         ("an old one that stays", 8192, [*four, old, old], "1.6"),
+                                         ("one of a kind that is not known here", 8192, [odd, *four, {}], "1.4"),
+                                         ("as many as a phone can show", 4096, four, None)):
+            with self.subTest(name=name):
+                path = self.save("finished.gltf", json.dumps({"asset": {"version": "2.0"}, "images": images}))
+                self.assertEqual(adapter._heavy(path, size), want and said.format(want, 4096))
+        with mock.patch.object(adapter, "COMMON_MAPS", 127), \
+                mock.patch.object(bake, "_measure", side_effect=[(8192, 8192), (8192, 4096)]):      # its two new maps
+            self.assertEqual(self.warned(self.scene((plate(0), {}))), [said.format("0.5", 127)])
 
     def test_a_new_layout_is_counted_and_not_trusted(self):
         adapter._load_blender()
@@ -3700,12 +3839,12 @@ class BakeTests(test_adapter.UnwrapTests):
                 self.assertEqual(look(self.scene(*parts), reach=0.1)[0], 4)
         with mock.patch.object(bake, "rays", return_value=16):          # four rays in a pass are too few to tell
             self.assertEqual(look(CUBE)[0], 4)
-        # a floor in the first tile, its roof in the last one, and two tiles without anything
+        # a floor in the first tile, its roof in the last one, and two tiles without anything, which get no look at all
         square = np.reshape(plate(0), (-1, 3))[:, [0, 2]] * 0.4 + 0.05
         path = self.scene((plate(0), {}, {"TEXCOORD_0": square}), (plate(0.2), {}, {"TEXCOORD_0": square + 0.5}))
         with mock.patch.object(bake, "TILE", 64):
             number, shade = look(path, layout="keep")
-        self.assertEqual(number, 4 + 3)
+        self.assertEqual(number, 4 + 1)
         self.assertLess(shade[28:36, 28:36].max(), 200)
         self.assertEqual(shade[92:100, 92:100].min(), 255)
 
@@ -4530,8 +4669,22 @@ class BakeTests(test_adapter.UnwrapTests):
                     points, normals = part.points[part.corners], np.array(plate(0)) * 0 + (0, 1, 0)
                     np.testing.assert_allclose(found, np.dstack(numpy_frames(points, normals, places * (1, -1))),
                                                atol=1e-6)
+        # where no part with bumps has any, those without bumps need none either
+        ways = {"TANGENT": [(1, 0, 0, 1)] * 6}
+        for name, lists, skins, want in (
+                ("none in the file", up, (bent,), [None, False, False]),
+                ("some in the file", {**up, **ways}, (bent,), [None, "rows", "rows"]),
+                ("none in the file and new ones", up, (bent, {"normalTexture": other}), [None, "rows", "rows", "rows"]),
+                ("taken out, since there are no normals", ways, (bent,), [False, False, False])):
+            with self.subTest(name=name):
+                places = {f"TEXCOORD_{n}": square for n in range(2)}
+                parts = [(skin, lists) for skin in skins] + [({}, up)] * 2
+                path = self.scene(*((plate(n), skin, {**places, **own}) for n, (skin, own) in enumerate(parts)),
+                                  **self.inside(png((128, 128, 255))))
+                found = self.bumpy(path, "keep", every=True).tangents
+                self.assertEqual(["rows" if isinstance(rows, np.ndarray) else rows for rows in found], want)
         # a model without any gets no lists for them, which would only take memory
-        self.assertNotIn("facing", self.bumpy(self.scene(parts[0])).thing.data.attributes)
+        self.assertNotIn("facing", self.bumpy(self.scene((plate(0), {}, up))).thing.data.attributes)
 
     def test_bumps_that_cannot_be_read_refuse_nothing(self):
         # two plates on one place of the layout, so that their looks are compared as well
@@ -5215,6 +5368,11 @@ class BakeTests(test_adapter.UnwrapTests):
                 colour = self.maps(self.bake(path, layout="keep", quality="draft"))["base_color"]
                 self.assertEqual([np.unique(half.reshape(-1, colour.shape[2]), axis=0).tolist()
                                   for half in (colour[:, :64], colour[:, 64:])], [[[255, 0, 0]], [[0, 0, 255]]])
+        # one that something raises later still needs the opacity
+        raised = [{"channels": [{"target": self._pointer("/materials/0/alphaCutoff")}], "samplers": []}]
+        path = self.scene((plate(0), {**skin, "alphaCutoff": 0}, {"TEXCOORD_0": square}), **lists, animations=raised)
+        colour = self.maps(self.bake(path, layout="keep"))["base_color"]
+        self.assertEqual([np.unique(half[:, :, 3]).tolist() for half in (colour[:, :64], colour[:, 64:])], [[255], [0]])
 
     def test_the_margin_of_a_colour_is_averaged_as_light(self):
         adapter._load_blender()
@@ -5467,7 +5625,9 @@ class BakeTests(test_adapter.UnwrapTests):
         path = self.scene((plate(0), {}, {"TEXCOORD_0": square}),               # in the first tile
                           (plate(1), self.clear(0.5), {"TEXCOORD_0": square + 0.5}))        # in the last one
         with mock.patch.object(bake, "TILE", 64):
-            self.assertEqual(self.bake(path)["mesh"]["props"]["layout"], "kept")        # two empty tiles are no fault
+            with mock.patch.object(bake, "_pass", side_effect=single) as seen:
+                self.assertEqual(self.bake(path)["mesh"]["props"]["layout"], "kept")        # empty tiles are no fault
+            self.assertEqual({call.args[5] for call in seen.call_args_list}, {0, 3})
             for left_out in (0, 1):
                 def skip(thing, *more):
                     self.assertEqual(len(thing.data.materials), 2)
@@ -5476,6 +5636,69 @@ class BakeTests(test_adapter.UnwrapTests):
                 with self.subTest(left_out=left_out), mock.patch.object(bake, "_pass", skip), \
                         self.assertRaisesRegex(RuntimeError, r"^(\d+) of \1 pixels were not drawn"):     # of this tile
                     adapter.bake_model(path, self.QUICK, tempfile.mkdtemp(dir=self.tmp))
+
+    def test_a_surface_that_only_a_later_pass_finds_in_a_tile_is_drawn(self):
+        adapter._load_blender()
+        import bake
+        whole, rims = bake.draw, []
+
+        def both(*more, **named):
+            rows, there = whole(*more, **named)
+            with mock.patch.object(bake, "TILE", 64):
+                tiled, drawn = whole(*more, **named)
+            np.testing.assert_array_equal(drawn, there)
+            np.testing.assert_allclose(tiled.astype(int), rows, atol=1)
+            rims.append([int(there[own].sum()) for own in (np.s_[:64, 64:], np.s_[64:, :64], np.s_[64:, 64:])])
+            return rows, there
+        # Each ends 0.3 of a pixel beyond a border of the tiles, before the first middle there. A pass looks 0.25 aside.
+        skin = self.core(baseColorTexture={"index": 0})
+        for name, low, high, found in (("on the right", (20, 90), (64.3, 110), [21, 0, 0]),
+                                       ("below", (20, 63.7), (40, 110), [0, 21, 0])):
+            spots = (np.reshape(plate(0), (-1, 3))[:, [0, 2]] * np.subtract(high, low) + low) / 128
+            path = self.scene((plate(0), skin, {"TEXCOORD_0": spots * (1, -1) + (0, 1)}),
+                              **self.inside(self.halves((255, 100, 0), (0, 200, 90))))
+            with self.subTest(name=name), mock.patch.object(bake, "draw", both):
+                self.assertEqual(self.bake(path)["mesh"]["props"]["layout"], "kept")
+                self.assertEqual(rims.pop(), found)
+
+    @shaded
+    def test_nothing_finished_is_held_while_blender_draws(self):
+        adapter._load_blender()
+        import bake
+        draw, single, as_png, passes, maps, at_pass, at_map = bake.draw, bake._pass, adapter._as_png, [], [], [], []
+
+        def alive(found):
+            return [name for name, one in found if one() is not None]
+
+        def one(thing, way, *more):
+            at_pass.append((way, alive(passes)))
+            rows = single(thing, way, *more)
+            passes.append((way, weakref.ref(rows)))
+            return rows
+
+        def whole(thing, way, *more, **named):
+            at_map.append((way, alive(maps)))
+            rows, there = draw(thing, way, *more, **named)
+            maps.extend((way, weakref.ref(one)) for one in (rows, there))
+            return rows, there
+
+        def png(rows):
+            maps.append(("png", weakref.ref(rows)))
+            return as_png(rows)
+        picture = {"index": 0}
+        skin = {"alphaMode": "BLEND", "normalTexture": picture, "emissiveTexture": picture, "emissiveFactor": [1, 1, 1],
+                "pbrMetallicRoughness": {"baseColorTexture": picture, "metallicRoughnessTexture": picture}}
+        spots = {"TEXCOORD_0": np.reshape(plate(0), (-1, 3))[:, [0, 2]] * 0.8 + 0.1}
+        path = self.scene((plate(0), skin, spots), **self.inside(self.halves((255, 100, 0, 255), (0, 200, 90, 60))))
+        with mock.patch.object(bake, "draw", whole), mock.patch.object(bake, "_pass", one), \
+                mock.patch.object(adapter, "_as_png", png), \
+                mock.patch.object(bake, "_nothing_shades", lambda *_: False):       # a mock would hold what it is given
+            self.bake(path)
+        # the values hold three maps, and the shade joins the first of them
+        self.assertEqual(at_map, [("colour", []), ("values", []), ("shade", ["values"]), ("bumps", []), ("glow", [])])
+        # the opacity is the weight of the colour that was drawn just before it
+        self.assertEqual({(way, *names) for way, names in at_pass},
+                         {("colour",), ("clear", "colour"), ("values",), ("shade",), ("bumps",), ("glow",)})
 
     @shaded
     def test_the_grain_of_two_tiles_is_not_the_same(self):
@@ -5558,6 +5781,292 @@ class BakeTests(test_adapter.UnwrapTests):
                     floors.append(seen.value[own].mean())
                 self.assertAlmostEqual(floors[0], want, delta=0.04)
                 self.assertAlmostEqual(*floors, delta=0.01)
+
+    def flat_side(self, start, one, two, low, high):
+        """Two triangles that begin at start and go along one and two, and their places in the picture, low to high."""
+        square = np.array([(0, 0), (1, 0), (1, 1), (0, 0), (1, 1), (0, 1)])
+        return (start + square @ np.array([one, two])).reshape(2, 3, 3), low + square * np.subtract(high, low)
+
+    def boxed(self, low, high, left, up):
+        """A box, and its six sides beside each other in the quarter of the picture that begins at left and up."""
+        sides = [self.flat_side((0, 0, 0), (1, 0, 0), (0, 1, 0), (left + 0.16 * (n % 3), up + 0.24 * (n // 3)),
+                                (left + 0.16 * (n % 3) + 0.15, up + 0.24 * (n // 3) + 0.23))[1] for n in range(6)]
+        return np.array(crate(low, high)), np.concatenate(sides)
+
+    def turned_round(self, part, mirrored=False):
+        """The same surface seen from behind, and for a mirrored half on the other side."""
+        return part[0][:, ::-1] * ((-1, 1, 1) if mirrored else 1), part[1].reshape(-1, 3, 2)[:, ::-1].reshape(-1, 2)
+
+    def stacked(self, name):
+        """A part of a scene with surfaces that share a place in its layout."""
+        floor = self.flat_side((-1.2, 0, -1), (0, 0, 2), (2.4, 0, 0), (0.51, 0.51), (0.99, 0.99))
+        half = [self.boxed((0.05, 0, -0.3), (0.35, 1, 0.3), 0.01, 0.01),
+                self.boxed((0.35, 0.55, -0.1), (0.8, 0.75, 0.1), 0.51, 0.01),
+                self.boxed((0.05, 1, -0.2), (0.25, 1.3, 0.2), 0.01, 0.51)]
+        figure = half + [self.turned_round(part, mirrored=True) for part in half] + [floor]
+        wall = self.flat_side((0.85, 0, -0.6), (0, 1.4, 0), (0, 0, 1.2), (0, 0.495), (0.001, 0.505))
+        cup = [self.boxed((-0.4, 0, -0.4), (0.4, 1, 0.4), 0.01, 0.01), floor,
+               self.turned_round(self.boxed((-0.36, 0.04, -0.36), (0.36, 1.001, 0.36), 0.01, 0.01))]
+        shapes = {"mirrored halves": figure, "the same beside a wall": figure + [wall], "a cup": cup,
+                  "equal bolts": [floor] + [self.boxed((x, 0, 0), (x + 0.12, 0.1, 0.12), 0.01, 0.01)
+                                            for x in (-0.9, -0.5, -0.1, 0.3, 0.7)],
+                  "two dark halves": [self.flat_side((x, y, -0.5), one, two, (low, 0.01), (low + 0.48, 0.49))
+                                      for x in (0, -1.2) for y, one, two, low in (
+                                          (0, (0, 0, 1), (1, 0, 0), 0.01), (0.03, (1, 0, 0), (0, 0, 1), 0.51))]}
+        triangles, spots = zip(*shapes[name])
+        return np.concatenate(triangles), {}, {"TEXCOORD_0": np.concatenate(spots)}
+
+    def finer(self, triangles, skin, lists):
+        """The same surface with each triangle cut into 64."""
+        rows = np.dstack((triangles, lists["TEXCOORD_0"].reshape(-1, 3, 2)))
+        for _ in range(3):
+            a, b, c = rows.transpose(1, 0, 2)
+            d, e, f = (a + b) / 2, (b + c) / 2, (c + a) / 2
+            rows = np.concatenate([np.stack(part, 1) for part in ((a, d, f), (d, b, e), (f, e, c), (d, e, f))])
+        return rows[:, :, :3], skin, {"TEXCOORD_0": rows[:, :, 3:].reshape(-1, 2)}
+
+    @shaded
+    def test_auto_asks_whether_stacked_surfaces_are_shaded_alike(self):
+        adapter._load_blender()
+        import bake
+        import glb
+        import unwrap
+
+        def borrowed(part):
+            model = glb.Model(self.scene(part))
+            shape = unwrap.Shape(model.parts)
+            flat = bake.own_layout(model, shape, 256, keep=True)[0]
+            adapter.bpy.ops.wm.read_factory_settings(use_empty=True)
+            thing, order, meshes, _ = bake.stage(model, shape.whole, flat)
+            bake.dress(meshes, order, model, shape.whole, self.tmp, 0.0001, 0.1, bake.stays(model, []))
+            group, parts = bake.layers(bake.sheets(shape, flat), flat, 256)
+            return bake.borrowed(thing, group, len(parts))
+        for name, low, high in (("mirrored halves", 0, 0.01), ("equal bolts", 0, 0.01), ("two dark halves", 0, 0.01),
+                                ("the same beside a wall", 0.03, 0.07), ("a cup", 0.1, 0.2)):
+            with self.subTest(name=name):
+                share = borrowed(self.stacked(name))
+                self.assertTrue(low <= share < high, share)
+                if name in ("mirrored halves", "a cup"):        # how finely it is cut may not matter
+                    self.assertAlmostEqual(borrowed(self.finer(*self.stacked(name))), share, delta=0.005)
+
+    @shaded
+    def test_a_wall_of_other_shades_gets_a_layout_of_its_own(self):
+        adapter._load_blender()
+        import bake as source
+        triangles, _, lists = self.stacked("a cup")
+        skin = {"normalTexture": {"index": 0}, **self.core(baseColorTexture={"index": 0})}
+        painted = self.scene((triangles, skin, lists), **self.inside(png("red", (256, 256))))
+        result = self.bake(painted, reach=0.1, gap=8)
+        props = result["mesh"]["props"]
+        share = re.fullmatch(r"(1\d\.\d)% of the surface would get the shade of other places", props["reason"])
+        self.assertTrue(share, props)
+        self.assertEqual((props["layout"], props["shared_pixels"]), ("new", 0))
+        self.assertNotIn("borrowed_shade", props)
+        replaced, lost = props["warnings"]
+        self.assertEqual(replaced, f"the model's own layout was replaced: {share[0]}; the layout keep or the occlusion "
+                                   "keep keeps more detail")
+        self.assertIn("times fewer pixels", lost)           # the notes go by the new places
+        # from here on all is as if a new one had been asked for: the places, the shade, the bumps and the file
+        asked = self.bake(painted, reach=0.1, gap=8, layout="new")
+        for name in ("mesh", "maps"):
+            with open(result[name]["path"], "rb") as one, open(asked[name]["path"], "rb") as other:
+                self.assertEqual(one.read(), other.read())
+
+        def bake(name, **settings):
+            return self.bake(self.scene(self.stacked(name)), reach=0.1, **settings)["mesh"]["props"]
+        alike, kept = bake("mirrored halves"), bake("a cup", layout="keep")
+        for props in (alike, kept):
+            self.assertEqual(props["layout"], "kept")
+            self.assertGreater(props["shared_pixels"], 1000)
+        self.assertLess(alike["borrowed_shade"], 0.01)
+        self.assertNotIn("warnings", alike)
+        self.assertEqual(f"{kept['borrowed_shade']:.1%}", share[1] + "%")
+        self.assertEqual(kept["warnings"], [
+            f"{share[1]}% of the surface shares its place with surfaces that are shaded otherwise, so it shows an "
+            "average; choose the layout auto or new"])
+        # nobody asks where no shade is baked, and where hardly anything is shared
+        for occlusion, much in (("none", True), ("bake", False)):
+            with self.subTest(occlusion=occlusion), mock.patch.object(source, "stacked", return_value=much):
+                props = bake("a cup", occlusion=occlusion)
+                self.assertEqual((props["layout"], "borrowed_shade" in props), ("kept", False))
+        for share, layout in ((0.0204, "kept"), (0.0206, "new")):
+            with self.subTest(share=share), mock.patch.object(source, "borrowed", return_value=share):
+                props = bake("a cup")
+                self.assertEqual((props["layout"], props.get("borrowed_shade", 0.02), len(props.get("warnings", []))),
+                                 (layout, 0.02, layout == "new"))
+        # what only the writer of a new layout reads is checked here too, before the maps are drawn
+        broken = {"extensions": {"ACME_look": {"shadeTexture": {"index": 0, "texCoord": "uv1"}}}}
+        path = self.scene((triangles, broken, lists), extensionsUsed=["ACME_look"], **self.inside(png("white")))
+        with mock.patch.object(source, "maps", side_effect=AssertionError):
+            self.refused(path, "model.unreadable", "broken texCoord")
+
+    @shaded
+    def test_a_clean_layout_is_not_asked_about_its_shade(self):
+        adapter._load_blender()
+        import bake
+        with mock.patch.object(bake, "stacked", side_effect=AssertionError), \
+                mock.patch.object(bake, "layers", side_effect=AssertionError):
+            path = self.scene(*self.apart((plate(0), {})))
+            self.assertNotIn("borrowed_shade", self.bake(path)["mesh"]["props"])
+            with mock.patch.object(bake, "shared_pixels", return_value=9):      # and a new one is not made twice
+                self.assertNotIn("borrowed_shade", self.bake(path, layout="new")["mesh"]["props"])
+        once, twice = self.cells(1, 0, 100), [self.cells(1, 104, 104 + side) for side in (14, 15)]
+        for small, want in zip(twice, (False, True)):       # 196 and 225 pixels of about 10,200
+            self.assertEqual(bake.stacked(np.concatenate((once, small, small)), 128), want)
+
+    @shaded
+    def test_without_room_for_a_new_layout_the_old_one_is_kept(self):
+        adapter._load_blender()
+        import unwrap
+        path, real = self.scene(self.stacked("a cup")), unwrap.lay_out
+
+        def no_room(*asked):
+            return real(*asked)[0], None, 9, 1
+        want = self.bake(path, layout="keep", reach=0.1)
+        with mock.patch.object(unwrap, "lay_out", no_room):
+            result = self.bake(path, reach=0.1)
+            self.refused(path, "model.too-many-pieces", layout="new")
+        props = result["mesh"]["props"]
+        self.assertEqual((props["layout"], props["borrowed_shade"]),
+                         ("kept", want["mesh"]["props"]["borrowed_shade"]))
+        self.assertRegex(props["warnings"][0], "so it shows an average; choose a larger size$")
+        for name, rows in self.maps(result).items():        # and the attempt left nothing that casts a shade
+            np.testing.assert_array_equal(rows, self.maps(want)[name])
+
+    def floors(self, *names):
+        """A floor under a roof and one under the open sky, on the same place of the layout."""
+        spots = np.reshape(plate(0), (-1, 3))[:, [0, 2]] * 0.45 + 0.02
+        parts = {"dark": (plate(0), {}, {"TEXCOORD_0": spots}), "open": (plate(0, 1, 4), {}, {"TEXCOORD_0": spots}),
+                 "roof": (plate(0.2), {}, {"TEXCOORD_0": spots + (0.5, 0)}),
+                 "line": ([((0, 0, 0), (1, 0, 0), (0.5, 0, 1e-7))], {}, {"TEXCOORD_0": spots[:3] + (0, 0.5)})}
+        return self.scene(*(parts[name] for name in names))
+
+    def test_stacked_surfaces_show_the_average_of_their_shades(self):
+        adapter._load_blender()
+        import bake
+        single, looks = bake._pass, []
+
+        def one(thing, way, picture, look, *more):
+            looks.append(look)
+            return single(thing, way, picture, look, *more)
+        # alone the two have 0.178 and 1. A line in space is not drawn, and so in no group.
+        for names, dark, tile in ((("dark", "roof", "open"), 0, 2048), (("line", "open", "roof", "dark"), 3, 64)):
+            with self.subTest(names=names), mock.patch.object(bake, "TILE", tile), \
+                    mock.patch.object(bake, "layers", wraps=bake.layers) as asked:
+                seen = self.shade(self.floors(*names), layout="keep", quality="fast")
+                self.assertAlmostEqual(self.middle(seen, dark), 0.589, delta=0.012)
+                # first for the question, and then not above the size of one tile
+                self.assertEqual([call.args[2] for call in asked.call_args_list], [256, min(tile, 128)])
+        with mock.patch.object(bake, "_pass", one), mock.patch.object(bake, "borrowed", return_value=0):
+            seen = self.shade(self.floors("open", "open"), layout="keep", quality="fast")
+        self.assertEqual((seen.value.min(), [look.layer for look in looks]), (1, [0, 1]))
+
+    @shaded
+    def test_a_material_left_out_under_another_is_an_error(self):
+        adapter._load_blender()
+        import bake
+        single, spots = bake._pass, {"TEXCOORD_0": np.reshape(plate(0), (-1, 3))[:, [0, 2]] * 0.5 + 0.1}
+        path = self.scene((plate(0), {}, spots), (plate(1), self.clear(0.5), spots))
+        for left_out in (0, 1):
+            def skip(thing, *more):
+                self.assertEqual(len(thing.data.materials), 2)
+                thing.data.materials[left_out].node_tree.nodes.active.select = False
+                return single(thing, *more)
+            with self.subTest(left_out=left_out), mock.patch.object(bake, "_pass", skip), \
+                    mock.patch.object(bake, "borrowed", return_value=0), \
+                    self.assertRaisesRegex(RuntimeError, r"^(\d+) of \1 pixels were not drawn"):
+                adapter.bake_model(path, {**self.QUICK, "layout": "keep"}, tempfile.mkdtemp(dir=self.tmp))
+
+    def test_layers_share_out_the_rays(self):
+        adapter._load_blender()
+        import bake
+        import unwrap
+
+        def layers(*sheets, points=None, most=1):
+            """The groups of the triangles of each sheet, and the parts of the rays of each group."""
+            flat = np.concatenate(sheets)
+            heights = np.repeat(np.arange(len(sheets)), [3 * len(sheet) for sheet in sheets])
+            points = np.c_[flat.reshape(-1, 2), heights] if points is None else points
+            part = SimpleNamespace(place=np.eye(4), points=points, corners=np.arange(len(points)).reshape(-1, 3))
+            group, parts = bake.layers(bake.sheets(unwrap.Shape([part]), flat), flat, 128)
+            for number in range(len(parts)):        # none is empty, and on no pixel does one have two surfaces
+                self.assertEqual(bake.covers(flat[group == number], 128).max(), most if number == 32 else 1)
+            ends = np.cumsum([len(sheet) for sheet in sheets])[:-1]
+            return [sorted(set(own)) for own in np.split(group.tolist(), ends)], parts
+        # up to 60.4, so that the last row of pixels is used by all, but not enough to be shared: nobody has it alone
+        square, wide = self.cells(1, 10, 60.4), self.cells(1, 10, 110.4)
+        for count, of in ((1, 1), (2, 1), (3, 1), (4, 2), (7, 2), (8, 4), (15, 4), (16, 8)):
+            with self.subTest(count=count):
+                self.assertEqual(layers(*[square] * count),
+                                 ([[k] for k in range(count)], [(k % of, of) for k in range(count)]))
+        # one that also lies alone somewhere gets all rays
+        self.assertEqual(layers(wide, *[square] * 3), ([[0], [1], [2], [3]], [(0, 1), (1, 2), (0, 2), (1, 2)]))
+        # a thousand screws may not take a thousand looks, but whoever is not drawn by then comes last
+        first = [[k] for k in range(32)]
+        self.assertEqual(layers(*[square] * 40)[0], first + [[-1]] * 8)
+        groups, parts = layers(*[square] * 39, wide)
+        self.assertEqual((groups, parts[32]), (first + [[-1]] * 7 + [[32]], (0, 1)))
+        self.assertEqual(layers(*[square] * 38, wide, wide, most=2)[0], first + [[-1]] * 6 + [[32]] * 2)
+        # one that overlaps by less than half a pixel shares nothing, and one without any pixel needs no look of its own
+        for other in (self.cells(1, 60, 100), self.cells(1, 20.6, 20.9)):
+            self.assertEqual(layers(square, other), ([[0], [0]], [(0, 1)]))
+        # two sheets in triangles smaller than a pixel, and one that is folded along a line
+        self.assertEqual(layers(*[self.cells(40, 40, 64)] * 2), ([[0], [1]], [(0, 1)] * 2))
+        folded = np.c_[np.concatenate((square, square)).reshape(-1, 2) - 10 / 128, np.zeros(12)]
+        folded[6:, 0] *= -1
+        self.assertEqual(layers(square, square, points=folded), ([[0], [1]], [(0, 1)] * 2))
+
+    def test_upright_strips_are_cut_as_fast_as_lying_ones(self):
+        adapter._load_blender()
+        import bake
+        import unwrap
+        rows, cover = [], unwrap._cover
+        lying = np.concatenate([self.cells(1, 10, 20) * (11, 0.01) + (-0.8, 0.007 * n) for n in range(50)])
+
+        def counted(spots):
+            rows.append(np.ptp(spots[:, :, 1], 1).sum())
+            return cover(spots)
+        for flat in (lying, lying[:, :, ::-1]):
+            part = SimpleNamespace(place=np.eye(4), points=np.insert(flat.reshape(-1, 2), 2, 0, 1),
+                                   corners=np.arange(3 * len(flat)).reshape(-1, 3))
+            with mock.patch.object(unwrap, "_cover", counted):
+                self.assertEqual(len(set(bake.sheets(unwrap.Shape([part]), flat).tolist())), 50)
+        self.assertAlmostEqual(rows[0], rows[1], delta=1)
+
+    def test_every_layer_gets_a_part_of_each_pass(self):
+        adapter._load_blender()
+        import bake
+        moves = [look.move for look in bake.shade_looks(8)]
+        parts = [(k % 8, 8) for k in range(16)]
+        looks = bake.shade_looks(64, parts)
+        # the first pass of all layers, then the second: so the first ones tell whether anything shades
+        self.assertEqual([(look.move, look.layer) for look in looks], [(move, k) for move in moves for k in range(16)])
+        for n in range(4):          # eight layers together shoot what one would shoot alone
+            shot = [ray for look in looks[16 * n:16 * n + 8] for ray in range(look.rays[0], sum(look.rays[:2]))]
+            self.assertEqual(shot, list(range(16 * n, 16 * n + 16)))
+            self.assertEqual([look.rays for look in looks[16 * n + 8:16 * n + 16]],
+                             [look.rays for look in looks[16 * n:16 * n + 8]])
+        few = bake.shade_looks(8, parts)        # never less than one
+        self.assertEqual([look.rays for look in few], [(2 * n + k % 2, 1, 8) for n in range(4) for k in range(16)])
+        nothing = np.ones((128, 128, 3), np.uint8), np.ones((128, 128), bool)
+        for of, want in ((4, bake._nothing_shades), (8, None)):         # one with 4 rays in a pass could miss its shade
+            with self.subTest(of=of), mock.patch.object(bake, "draw", return_value=nothing) as draw:
+                bake._occlusion(None, 128, 1, None, 128, None, [(0, 1), (0, of)])
+                self.assertIs(draw.call_args.kwargs["stop"], want)
+
+    def test_the_borrowed_share_is_that_of_all_layers_together(self):
+        adapter._load_blender()
+        import bake
+        # in the first pixel the two are 25 from their average, and in the second 26. The third layer is not there.
+        layers = [(np.repeat(np.uint8(row)[:, :, None], 3, 2), np.array(there)) for row, there in (
+            ([[100, 100, 0]], [[True, True, False]]), ([[150, 152, 90]], [[True] * 3]), ([[0] * 3], [[False] * 3]))]
+        with mock.patch.object(bake, "draw", side_effect=layers) as draw:
+            self.assertEqual(bake.borrowed("thing", "group", 3), 2 / 5)
+        for number, call in enumerate(draw.call_args_list):
+            self.assertEqual((*call.args[:3], call.args[4], call.kwargs), ("thing", "shade", 256, "DIFFUSE",
+                                                                           {"group": "group"}))
+            self.assertEqual([(look.layer, look.rays) for look in call.args[3]],
+                             [(number, (8 * n, 8, 32)) for n in range(4)])
 
     def test_a_part_that_moves_does_not_shade_the_others(self):
         path = self.scene(*self.apart((self.FLOOR, {}), (self.CRATE, {})))
@@ -5706,7 +6215,7 @@ class BakeTests(test_adapter.UnwrapTests):
         metal = {"extensions": {brushed: {"anisotropyStrength": 0.5}}}
         reasons = ["a clear coat of it has bumps of its own", "it is brushed metal, which follows the old directions",
                    "another look of it has bumps", "its bump picture cannot be read here",
-                   "a movement changes its bumps"]
+                   "a movement or a click changes its bumps"]
         self.assertEqual(why([{**bumps, **coated}, {**bumps, **metal}, bumps, shut, bumps, bumps],
                              (0,), (1,), (2, 5), (3,), (4,), (5,), moves=["/materials/4/normalTexture/scale"]),
                          dict(enumerate(reasons)))
@@ -5838,7 +6347,8 @@ class BakeTests(test_adapter.UnwrapTests):
             model = self.looks([material], (0,), moves=[f"/materials/0/{value}"], **self.inside(png("red")))
             return model.changes(0), bake.stays(model, bake.check_pictures(model))[1]
         glow = {"emissiveTexture": {"index": 0}, "emissiveFactor": [1, 1, 1]}
-        self.assertEqual(moved(place, **glow), ({place}, {0: "a movement changes the place of its glow picture"}))
+        self.assertEqual(moved(place, **glow),
+                         ({place}, {0: "a movement or a click changes the place of its glow picture"}))
         self.assertEqual(moved("emissiveFactor", **glow), ({"emissiveFactor"}, {}))
         self.assertEqual(moved(place), ({place}, {}))           # nothing glows there
 

@@ -185,8 +185,11 @@ def _areas(flat):
     return np.abs(one[:, 0] * two[:, 1] - one[:, 1] * two[:, 0]) / 2
 
 
-def _cover(triangles):
-    """Which grid points lie inside which triangle, a batch at a time: triangle numbers in rising order, x and y."""
+def _cover(triangles, most=None):
+    """Which grid points lie inside which triangle, a batch at a time: triangle numbers in rising order, x and y.
+
+    All points of a triangle come in one batch, and one alone can have millions. With most, a batch is cut between two
+    rows after about so many points, also within a triangle."""
     low = np.floor(triangles[:, :, 1].min(1)).astype(np.int64) + 1
     rows = np.ceil(triangles[:, :, 1].max(1)).astype(np.int64) - low
     able = np.flatnonzero((rows > 0) & (_areas(triangles) > 1e-9))
@@ -208,8 +211,11 @@ def _cover(triangles):
         inside = np.isfinite(left) & np.isfinite(right)
         begin = np.floor(np.where(inside, left, 0) + 1e-6).astype(np.int64) + 1          # a point on a side belongs to nobody
         until = np.ceil(np.where(inside, right, 0) - 1e-6).astype(np.int64)
-        row, step = _repeat(np.arange(len(number)), np.maximum(until - begin, 0) * inside)
-        yield number[row], begin[row] + step, y[row]
+        wide = np.maximum(until - begin, 0) * inside
+        cuts = [] if most is None else np.searchsorted(np.cumsum(wide), np.arange(most, wide.sum(), most))
+        for first, last in zip([0, *cuts], [*cuts, len(wide)]):
+            row, step = _repeat(np.arange(first, last), wide[first:last])
+            yield number[row], begin[row] + step, y[row]
 
 
 def _repeat(values, times):

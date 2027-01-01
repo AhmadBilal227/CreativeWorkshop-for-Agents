@@ -24,8 +24,9 @@ PASSES = {"draft": 2, "fast": 4, "clean": 4, "finest": 4}
 # size, since a picture is held several times as floats: one of 4096 pixels takes 268 MB each time.
 TILE = 2048
 # One pass. move: how far the layout is moved, in pixels to the right and up, always less than half of one. rays: the
-# first ray of this pass, how many it shoots, and how many all passes shoot together.
-Look = collections.namedtuple("Look", "move rays")
+# first ray of this pass, how many it shoots, and how many all passes shoot together. layer: the group of surfaces that
+# is drawn, see layers, or None for all.
+Look = collections.namedtuple("Look", "move rays layer", defaults=[None])
 THIN = 1e-6         # of the model's size: the step on which Shape joins points into one
 SLIVER = 0.1        # of its longest side: a triangle that rounding made out of a line is lower
 INSET = 0.01        # of a pixel: a middle that lies closer to a side may be left out by Blender, so it does not count
@@ -37,6 +38,11 @@ AROUND = np.array([(1, 0.8811), (-0.8811, 1), (-1, -0.8811), (0.8811, -1)])
 # and a half pixels on. A narrower one can lie between two pixels, where it goes unseen.
 BESIDE, NEAR = 0.2573, 0.0313
 MOST_LAYERS = 16    # times that a kept layout may cover the picture
+# Surfaces that share a place get the average of their shades. auto lets no more than this share of the surface get a
+# shade that is off by more than so many steps of 255, and nobody asks where less than this share of the map is shared.
+MOST_BORROWED, OFF = 0.02, 25
+MOST_DEEP = 32      # layers of such surfaces that are drawn one by one for the shade
+MOST_HELD = 2 ** 25     # numbers in each of the two lists of mixed_pixels, 134 MB: 2 for each pixel of a map of 4096
 SAME = 1e-5         # of the model's size: rounding may put surfaces of the very same place this far apart
 MOST_PICTURE = 8192 * 8192      # pixels of a picture in the model: memory follows their number, not the longer side
 # The kinds of picture that are opened, besides PNG, which _measure reads itself. Pillow tells the size of these without
@@ -62,7 +68,8 @@ def _cover(spots):
     a single pixel in most. So what is higher than wide is laid on its side."""
     high = np.ptp(spots[:, :, 1], 1) > np.ptp(spots[:, :, 0], 1)
     for chosen, turn in ((np.flatnonzero(~high), 1), (np.flatnonzero(high), -1)):
-        for number, *places in unwrap._cover(spots[chosen][:, :, ::turn]):
+        # at most about a million pixels at a time: the lists of all pixels of a large triangle would take gigabytes
+        for number, *places in unwrap._cover(spots[chosen][:, :, ::turn], 1_000_000):
             yield chosen[number], *places[::turn]
 
 
@@ -207,8 +214,7 @@ def mixed_pixels(model, drawn, flat, size, stays=({}, {}), shared=None):
 
     shared is what _shared says of flat, where that is known already."""
     shared = _shared(flat, size) if shared is None else shared
-    shared = np.flatnonzero(shared[::-1])       # rows from the bottom, as _cover counts them
-    if not len(shared):
+    if not shared.any():
         return 0
     looks = np.repeat(_drawn_looks(model, stays), [len(part.corners) for part in model.parts])[drawn]
     seen = np.dstack((np.repeat(looks[:, None], 3, 1), _seen(model, stays)[drawn]))
@@ -220,29 +226,44 @@ def mixed_pixels(model, drawn, flat, size, stays=({}, {}), shared=None):
     for row in np.moveaxis(seen, 2, 0):
         if np.ptp(row) > 0 and not any(np.array_equal(row, other) for other in rows):
             rows.append(row)
-    if not rows:
-        return 0
-    where = np.full(size * size, -1, np.int32)
-    where[shared] = np.arange(len(shared))
-    low = np.full((len(rows), len(shared)), np.inf, np.float32)
-    high = -low
+    left, mixed = shared[::-1].ravel(), 0       # rows from the bottom, as _cover counts them
     spots = flat * size + BESIDE * AROUND[0] - 0.5      # one of the points around the middle, for all surfaces the same
+    while rows and left.any():
+        # Only so many numbers at a time as fit, since all 21 of a whole map would take gigabytes.
+        most = max(MOST_HELD // int(left.sum()), 1)
+        apart = _apart(rows[:most], spots, left, size)
+        mixed += int(apart.sum())
+        left, rows = left & ~apart, rows[most:]         # what is mixed already needs no second look
+    return mixed
+
+
+def _apart(rows, spots, chosen, size):
+    """Which of the chosen pixels lie under triangles that are more than 1 apart in one of these numbers.
+
+    Each row has three numbers for every triangle, one for a corner. Both lists of pixels are flat and start at the
+    bottom."""
+    where = np.cumsum(chosen, dtype=np.int32)
+    low = np.full((len(rows), where[-1]), np.inf, np.float32)
+    where[~chosen] = 0
+    where -= 1              # the place of each chosen pixel in low and high, and -1 for the others
+    high = -low
     a, b, c = spots.transpose(1, 0, 2)
-    for batch in _cover(spots):
-        for start in range(0, len(batch[0]), 1_000_000):        # one triangle alone can hold millions of pixels
-            number, x, y = (values[start:start + 1_000_000] for values in batch)
-            pixel = where[y * size + x]
-            number, x, y, pixel = (values[pixel >= 0] for values in (number, x, y, pixel))
-            # how near the point is to each corner, as shares of 1
-            one, two, way = b[number] - a[number], c[number] - a[number], np.c_[x, y] - a[number]
-            room = one[:, 0] * two[:, 1] - one[:, 1] * two[:, 0]
-            second = (way[:, 0] * two[:, 1] - way[:, 1] * two[:, 0]) / room
-            third = (one[:, 0] * way[:, 1] - one[:, 1] * way[:, 0]) / room
-            for row, least, most in zip(rows, low, high):
-                values = row[number, 0] * (1 - second - third) + row[number, 1] * second + row[number, 2] * third
-                np.minimum.at(least, pixel, values.astype(np.float32))
-                np.maximum.at(most, pixel, values.astype(np.float32))
-    return int((high - low > 1).any(0).sum())
+    for number, x, y in _cover(spots):
+        pixel = where[y * size + x]
+        number, x, y, pixel = (values[pixel >= 0] for values in (number, x, y, pixel))
+        # how near the point is to each corner, as shares of 1
+        one, two, way = b[number] - a[number], c[number] - a[number], np.c_[x, y] - a[number]
+        room = one[:, 0] * two[:, 1] - one[:, 1] * two[:, 0]
+        second = (way[:, 0] * two[:, 1] - way[:, 1] * two[:, 0]) / room
+        third = (one[:, 0] * way[:, 1] - one[:, 1] * way[:, 0]) / room
+        for row, least, most in zip(rows, low, high):
+            values = row[number, 0] * (1 - second - third) + row[number, 1] * second + row[number, 2] * third
+            np.minimum.at(least, pixel, values.astype(np.float32))
+            np.maximum.at(most, pixel, values.astype(np.float32))
+    high -= low
+    apart = np.zeros(len(where), bool)
+    apart[chosen] = (high > 1).any(0)
+    return apart
 
 
 def _drawn_looks(model, stays=({}, {})):
@@ -452,11 +473,12 @@ def stage(model, drawn, flat):
             copies.append((own, others))
     points, told = (np.take_along_axis(rows, order[:, :, None], 1) for rows in (points, told))
     mesh = _loose("bake", points)
-    unwrap._write(mesh.uv_layers.new(name=unwrap.LAYOUT).uv, "vector", np.take_along_axis(flat, order[:, :, None], 1))
+    mesh.uv_layers.new(name=unwrap.LAYOUT)
     # As a list of its own, since Blender's call for normals rounds them and is much slower.
     unwrap._write(mesh.attributes.new("custom_normal", "FLOAT_VECTOR", "CORNER").data, "vector", _facing(points, told))
     mesh.update()
     thing = bpy.data.objects.new("bake", mesh)
+    lay(thing, flat, order)
     bpy.context.scene.collection.objects.link(thing)
     meshes = [(mesh, slice(None))]
     for own, others in copies:
@@ -470,6 +492,11 @@ def stage(model, drawn, flat):
             other.matrix_parent_inverse = Matrix(place @ np.linalg.inv(fit))
             bpy.context.scene.collection.objects.link(other)
     return thing, order, meshes, turns
+
+
+def lay(thing, flat, order):
+    """Write the places of the corners, flat, into the layout of the object that stage made with this order."""
+    unwrap._write(thing.data.uv_layers[unwrap.LAYOUT].uv, "vector", np.take_along_axis(flat, order[:, :, None], 1))
 
 
 def _arrange(model, drawn, local):
@@ -657,8 +684,10 @@ def relief(thing, order, model, drawn, places, turns, kept, stays, every=False):
     them out.
 
     every says that parts without bumps get the map as well, as where materials become one. It is flat there, but a
-    viewer still asks for tangents, and only parts with the same lists can be joined."""
+    viewer still asks for tangents, and only parts with the same lists can be joined. So they get some if a part with
+    bumps has any, new ones or those of the file."""
     tangents, mirrored = [None] * len(model.parts), poses(model)[0]
+    flat, needed = [], False
     counts = [len(part.corners) for part in model.parts]
     # at each corner the normal, for each of the two frames its tangent and sign, and the strength in three directions
     corners = np.zeros((sum(counts), 3, 14))
@@ -677,10 +706,15 @@ def relief(thing, order, model, drawn, places, turns, kept, stays, every=False):
             # see poses.
             tangents[n] = False if told is None or part.mesh in mirrored else np.dstack(new)
         if info is None:
+            flat.append(n)
             continue
+        needed |= "TANGENT" in part.primitive["attributes"] if tangents[n] is None else tangents[n] is not False
         # A stronger one looks the same, and its square would be too large for a number of the shader.
         height = np.clip(model.matter(part).height, -1e6, 1e6)
         rows[:] = np.dstack((_sound(points, told), *old, *new, np.broadcast_to((height, height, 1), points.shape)))
+    if not needed:      # a viewer makes the directions of these bumps itself, and flat ones look the same with any
+        for n in flat:
+            tangents[n] = False
     if not corners.any():
         return tangents         # no bumps are drawn at all
     facing, *both, scale = np.split(corners[drawn], (3, 7, 11), 2)
@@ -805,11 +839,12 @@ def stays(model, pictures):
              "it is brushed metal, which follows the old directions"),
             (any(glb._named(look.get("normalTexture")) for look in rest), "another look of it has bumps"),
             (_shut(model, parts[number], old_bumps, pictures), "its bump picture cannot be read here"),
-            (old_bumps and any(name.startswith("normalTexture") for name in moved), "a movement changes its bumps"))
+            (old_bumps and any(name.startswith("normalTexture") for name in moved),
+             "a movement or a click changes its bumps"))
         of_glow = (
             (_shut(model, parts[number], old_glow, pictures), "its glow picture cannot be read here"),
             (old_glow and any(name.startswith("emissiveTexture") for name in moved),
-             "a movement changes the place of its glow picture"))
+             "a movement or a click changes the place of its glow picture"))
         for kept, reasons in ((bumps, of_bumps), (glow, of_glow)):
             kept.update([(number, reason) for holds, reason in reasons if holds][:1])       # the first one counts
     return bumps, glow
@@ -923,8 +958,10 @@ def dress(meshes, order, model, drawn, work, near, reach, stays):
         number, places, tint = model.colour(part)
         spots["before"].append((np.zeros((len(part.own), 2)) if places is None else places)[part.corners])
         matter = model.matter(part)
-        # what lies at the cutoff is solid, so one of 0 cuts nothing away and no opacity hides a colour
-        clear = model.see_through(part.primitive) and (matter.cutoff is None or matter.cutoff > 0)
+        # What lies at the cutoff is solid, so one of 0 cuts nothing away and no opacity hides a colour. But a movement
+        # or a click that raises it needs the opacity.
+        raised = "alphaCutoff" in model.changes(part.primitive.get("material"))
+        clear = model.see_through(part.primitive) and (matter.cutoff is None or matter.cutoff > 0 or raised)
         see_through |= clear
         tint = np.maximum(tint, 0)[part.corners]            # a value below zero could look like MARK
         solid = np.ones_like(tint[:, :, 3:])
@@ -1176,10 +1213,99 @@ def picture_looks(side):
     return [Look(move=(right, up), rays=(0, 1, 1)) for up in steps for right in steps]
 
 
-def shade_looks(rays):
-    """The four passes of the shade. They share out one run of rays: four runs of their own would leave more grain."""
-    moves = [(-0.25, -0.25), (0.25, 0.25), (0.25, -0.25), (-0.25, 0.25)]
-    return [Look(move=move, rays=(k * rays // 4, rays // 4, rays)) for k, move in enumerate(moves)]
+def stacked(flat, size):
+    """Whether so many of the pixels that are used are shared that the shade there matters."""
+    times = around(flat, size, BESIDE)
+    return bool((times > 1).sum() >= MOST_BORROWED * (times > 0).sum())
+
+
+def sheets(shape, flat):
+    """The number of the piece of each triangle that shape has kept. A piece that lies on itself is cut.
+
+    Two mirrored halves that are joined at the seam are such a piece."""
+    label, pairs = shape.pieces(flat)
+    # This takes time for each row that a triangle crosses, so a layout of upright strips is laid on its side.
+    wide, high = np.ptp(flat, 1).sum(0)
+    return unwrap._unstack(flat[:, :, ::-1] if high > wide else flat, label, pairs)
+
+
+def layers(piece, flat, size):
+    """Sort the triangles into groups that are drawn one after the other, so that the shade of each surface is known.
+
+    piece is what sheets returned: a triangle smaller than a pixel lies on no middle, so nobody could tell what it alone
+    shares. Returns for each triangle the number of its group, or -1 if it need not be drawn, and for each group
+    (k, of): it shoots the k-th of so many equal parts of the rays. Surfaces of one group share no pixel, except for
+    those that are left after MOST_DEEP layers."""
+    count, shared = piece.max() + 1, _shared(flat, size)[::-1].ravel()      # rows from the bottom, as _cover has them
+    deep, found = np.zeros(size * size, np.int32), []
+    lowest, highest = np.full(size * size, count, np.int32), np.full(size * size, -1, np.int32)
+    for number, x, y in _cover(flat * size + BESIDE * AROUND[0] - 0.5):
+        own, pixel = piece[number].astype(np.int32), (y * size + x).astype(np.int32)
+        np.minimum.at(lowest, pixel, own)
+        np.maximum.at(highest, pixel, own)
+        own, pixel = own[shared[pixel]], pixel[shared[pixel]]
+        np.add.at(deep, pixel, 1)
+        found.append((own, pixel))
+    alone = np.zeros(count, bool)           # whether a piece has a pixel that no other one uses
+    alone[lowest[lowest == highest]] = True
+    # How many lie on each other where the piece has the fewest beside it. One that is too small for any pixel lies alone.
+    least = np.full(count, len(flat) + 1, np.int32)
+    for own, pixel in found:
+        np.minimum.at(least, own, deep[pixel])
+    alone |= least > len(flat)
+    # Cycles shoots the same rays at the same pixel, so the layers share out one run of them. All together make the
+    # average, so the deeper they lie, the fewer each one needs.
+    of = np.select([alone, least >= 16, least >= 8, least >= 4], [1, 8, 4, 2], 1)
+    layer, drawn = np.zeros(count, np.int64), np.zeros(size * size, bool)
+    for k in range(1, MOST_DEEP + 1):       # a piece that is not the first one on all its pixels moves up
+        first, late, left = np.full(size * size, count, np.int32), np.zeros(count, bool), []
+        for own, pixel in found:
+            np.minimum.at(first, pixel, own)
+        for own, pixel in found:
+            late[own[first[pixel] < own]] = True
+        for own, pixel in found:
+            up = late[own]
+            drawn[pixel[~up]] = True
+            left.append((own[up], pixel[up]))
+        layer[late], found = k, left
+        if not late.any():
+            break
+    # One place can hold a thousand screws, and a thousand layers would take hours. So all that is left now comes into
+    # one more, and only if it has a pixel that nobody has drawn.
+    for own, pixel in found:
+        alone[own[~drawn[pixel]]] = True
+    layer[(layer == MOST_DEEP) & ~alone] = -1
+    kinds, groups = np.unique(np.c_[layer, of][layer >= 0], axis=0, return_inverse=True)
+    group = np.full(count, -1)
+    group[layer >= 0] = groups.ravel()
+    return group[piece], [(int(k % n), int(n)) for k, n in kinds]
+
+
+def shade_looks(rays, parts=((0, 1),)):
+    """The passes of the shade, four for each group of layers: first the first pass of each group, then the second.
+
+    They share out one run of rays: four runs of their own would leave more grain. parts is what layers returned."""
+    looks, quarter = [], rays // 4
+    for number, move in enumerate([(-0.25, -0.25), (0.25, 0.25), (0.25, -0.25), (-0.25, 0.25)]):
+        for group, (k, of) in enumerate(parts):
+            of = min(of, quarter)           # at least one ray in each pass
+            looks.append(Look(move, (number * quarter + k % of * (quarter // of), quarter // of, rays), group))
+    return looks
+
+
+def borrowed(thing, group, count):
+    """The share of the surface whose shade would be off by more than OFF if all that share a place got the average.
+
+    group says for each triangle of thing in which of so many groups layers has put it."""
+    # A small map tells enough. With 16 rays two dark halves that are alike seem to differ.
+    looks, shades = shade_looks(32), []
+    for number in range(count):
+        rows, there = draw(thing, "shade", 256, [look._replace(layer=number) for look in looks], "DIFFUSE", group=group)
+        shades.append(np.where(there, rows[:, :, 0], np.float32(MARK)))
+    shades = np.stack(shades)
+    there = shades != MARK
+    average = (shades * there).sum(0) / np.maximum(there.sum(0), 1)
+    return float((abs(shades - average)[there] > OFF).mean())
 
 
 def _pass(thing, way, picture, look, kind, seed=0):
@@ -1218,13 +1344,14 @@ def _nothing_shades(rows, drawn):
     return not ((dark[1:] & dark[:-1]).any() or (dark[:, 1:] & dark[:, :-1]).any())
 
 
-def draw(thing, way, size, looks, kind="EMIT", how="plain", weight=None, stop=None):
+def draw(thing, way, size, looks, kind="EMIT", how="plain", weight=None, stop=None, group=None):
     """The light that comes out this way, on average over these passes: bytes, rows from the top, and what was drawn.
 
     With the kind DIFFUSE it is the light that the shade leaves. how is that of _bytes. weight names another way out,
     drawn in the same passes: the more its red gives, the more a pass counts. Its own average comes back as a fourth
     channel. stop is a question about the numbers of a pass and what it drew. If the answer is yes for all passes of a
-    tile that have the move of the first one, the others are left out, and what was drawn is 1."""
+    tile that have the move of the first one, the others are left out, and what was drawn is 1. group is the number of
+    each triangle in layers: a look draws only those of its layer, and the others still shade them."""
     def places():           # asked for each time, since Blender may move them in memory during a bake
         return thing.data.uv_layers[unwrap.LAYOUT].uv
     # As double numbers: the way into a tile then rounds nothing, and a map of one tile is drawn just at its places.
@@ -1234,12 +1361,17 @@ def draw(thing, way, size, looks, kind="EMIT", how="plain", weight=None, stop=No
     picture.colorspace_settings.name = "Non-Color"
     for material in thing.data.materials:
         _target(material, picture)
-    # The pixels that the first pass has to draw, of the whole map: its tiles are compared with it one by one.
-    must = covers(flat + np.divide(looks[0].move, size), size, INSET) > 0
+    must = {}           # for each group the pixels of the whole map that it has to draw, as bits, since it can be many
     result, there = np.zeros((size, size, 4 if weight else 3), np.uint8), np.zeros((size, size), bool)
     # The last tiles may reach past the map. What lies outside is cut off, so one picture serves them all.
     corners = [(top, left) for top in range(0, size, tile) for left in range(0, size, tile)]
+    least, most = flat.min(1) * size, flat.max(1) * size
     for number, (top, left) in enumerate(corners):
+        # A tile that no triangle reaches stays empty, since each pass would read the whole scene again for nothing.
+        # None of them finds more: they move the layout by less than the half pixel from a border to the first middle.
+        corner = np.array([left, size - top - tile])
+        if not ((least < corner + tile) & (most > corner)).all(1).any():
+            continue
         own = np.s_[top:top + tile, left:left + tile]
         high, wide = there[own].shape
         total, times = np.zeros((tile, tile, 4), np.float32), np.zeros((tile, tile, 1), np.uint8)
@@ -1248,17 +1380,24 @@ def draw(thing, way, size, looks, kind="EMIT", how="plain", weight=None, stop=No
             if enough and look.move != looks[0].move:
                 total[:, :, :3] = total[:, :, 3:]
                 break
+            mine = np.ones(len(flat), bool) if group is None else group == look.layer
             # in pixels of the map, which a layout counts from the bottom, and then as a share of the tile
-            unwrap._write(places(), "vector", (flat * size + look.move - (left, size - top - tile)) / tile)
+            spots = (flat * size + look.move - (left, size - top - tile)) / tile
+            spots[~mine] = -9           # far outside the picture
+            unwrap._write(places(), "vector", spots)
             rows = _pass(thing, way, picture, look, kind, number)         # else each tile has the same grain
             drawn = rows[:, :, :1] != MARK
-            if look is looks[0]:
-                # Blender says that all went well even when it left out a material. One that lies wholly under another
-                # in a layout kept on request is not noticed. That is accepted: its pixels still hold the value of one
-                # of their surfaces, and more is not promised there. A material left out of one pass is left out of all.
-                lost = int((must[own] & ~drawn[:high, :wide, 0]).sum())
+            if look.move == looks[0].move:
+                # Blender says that all went well even when it left out a material. So the first pass of each group is
+                # compared with what it has to draw: a material left out of one pass is left out of all. One that lies
+                # wholly under another is only noticed where the two are in different groups.
+                if look.layer not in must:
+                    moved = flat[mine] + np.divide(look.move, size)
+                    must[look.layer] = np.packbits(covers(moved, size, INSET) > 0, axis=1)
+                want = np.unpackbits(must[look.layer][top:top + tile], axis=1)[:, left:left + wide] > 0
+                lost = int((want & ~drawn[:high, :wide, 0]).sum())
                 if lost:
-                    raise RuntimeError(f"{lost} of {int(must[own].sum())} pixels were not drawn")
+                    raise RuntimeError(f"{lost} of {int(want.sum())} pixels were not drawn")
             counts = drawn.astype(np.float32)
             if weight:      # never quite nothing: where all is clear, the colour is the average as without a weight
                 counts *= _pass(thing, weight, picture, look, kind)[:, :, :1].clip(0, 1) + 1e-6
@@ -1267,6 +1406,7 @@ def draw(thing, way, size, looks, kind="EMIT", how="plain", weight=None, stop=No
             total[:, :, 3:] += counts
             times += drawn
             enough = enough and stop(rows, drawn[:, :, 0])
+            del rows, drawn, counts         # Blender needs the most memory of all, so nothing waits for its next pass
         rows = total[:, :, :3] / np.maximum(total[:, :, 3:], 1e-6)
         rows = _bytes(rows * 2 - 1 if how == "bumps" else rows, how)        # a surface gives off 0 to 1, never less
         if weight:
@@ -1352,12 +1492,12 @@ def _fill_from(small, rows, there, how):
         np.copyto(rows[strip], part.repeat(2, 0).repeat(2, 1)[:high, :wide], where=~there[strip][:, :, None])
 
 
-def maps(thing, size, margin, clear, plain, looks, rays, occlusion, borders=None):
+def maps(thing, size, margin, clear, plain, looks, rays, occlusion, borders=None, group=None, parts=((0, 1),)):
     """The finished maps one after the other: a name and 8 bits a value.
 
     clear and plain are what dress returns, looks the passes of each way out but the shade, and rays the number of rays
     of the shade, 0 without a fresh one. occlusion is the setting. borders are the pixels, if any, that take the average
-    of looks["borders"] instead."""
+    of looks["borders"] instead. group and parts are what layers returned, where each layer gets a shade of its own."""
     def drawn(way, how="plain", weight=None):
         if way in plain:
             return np.full((size, size, 3), _bytes(plain[way], how)), np.ones((size, size), bool)
@@ -1365,6 +1505,10 @@ def maps(thing, size, margin, clear, plain, looks, rays, occlusion, borders=None
         if borders is not None and len(looks[way]) < len(looks["borders"]):
             rows[borders] = draw(thing, way, size, looks["borders"], how=how, weight=weight)[0][borders]
         return rows, there
+
+    def whole(way, how="plain"):
+        rows, there = drawn(way, how)
+        return fill(rows, grow(rows, there, margin, how), how)
 
     def colour():
         rows, there = drawn("colour", "light", "clear" if clear and "clear" not in plain else None)
@@ -1379,29 +1523,26 @@ def maps(thing, size, margin, clear, plain, looks, rays, occlusion, borders=None
         fill(rows, grow(rows, solid if solid.any() else there, margin, "light"), "light")
         return np.dstack((rows, opacity)) if clear else rows
     yield "base_color", colour()
-    values, there = drawn("values")
-    fill(values, grow(values, there, margin))
-    yield "occlusion", _occlusion(thing, size, margin, None if occlusion == "none" else values[:, :, 0], rays)
+    values = whole("values")
+    yield "occlusion", _occlusion(thing, size, margin, None if occlusion == "none" else values[:, :, 0], rays,
+                                  group, parts)
     yield "roughness", values[:, :, 1]
     yield "metallic", values[:, :, 2]
-    bumps, there = drawn("bumps", "bumps")
-    fill(bumps, grow(bumps, there, margin, "bumps"), "bumps")
-    yield "normal", bumps
-    glow, there = drawn("glow", "light")
-    fill(glow, grow(glow, there, margin, "light"), "light")
-    yield "emissive", glow
+    del values              # a map that is done takes memory that Blender needs for the next one
+    yield "normal", whole("bumps", "bumps")
+    yield "emissive", whole("glow", "light")
 
 
-def _occlusion(thing, size, margin, own, rays):
+def _occlusion(thing, size, margin, own, rays, group, parts):
     """The finished occlusion: the darker of own, a map or None, and of a fresh shade if there are rays for one."""
     if own is None:
         own = np.full((size, size), 255, np.uint8)
     if not rays:
         return own
-    looks = shade_looks(rays)
+    looks = shade_looks(rays, parts)
     # Each pass sees as far as all of them, so one tells whether there is any shade, if it has enough rays to find it.
-    stop = _nothing_shades if looks[0].rays[1] >= 8 else None
-    shade, there = draw(thing, "shade", size, looks, "DIFFUSE", stop=stop)
+    stop = _nothing_shades if min(look.rays[1] for look in looks) >= 8 else None
+    shade, there = draw(thing, "shade", size, looks, "DIFFUSE", stop=stop, group=group)
     shade = shade[:, :, :1]
     fill(shade, grow(shade, there, margin))
     # The darker one: a picture of the file mostly holds the same shade already, and twice would be too dark.

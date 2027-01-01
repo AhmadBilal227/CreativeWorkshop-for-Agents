@@ -2,7 +2,8 @@
 
 `3d.texture.bake` draws the colour, the soft shade (ambient occlusion), the roughness, the metallic values, the bumps
 and the glow of a model into pictures that all share one layout. You get the pictures, and the model with these pictures
-on it, for a game engine, the web or AR.
+on it, for a game engine, the web or AR. What happens inside is told in
+[How texture baking works](how-texture-baking-works.md).
 
 ```sh
 bin/cw run 3d.texture.bake robot.glb -o baked/
@@ -30,7 +31,10 @@ gives no light. The ZIP has all six in any case.
 model also gets fresh tangents, the directions that the picture is read by. They follow MikkTSpace, the standard of game
 engines.
 
-`emissive.png` holds the picture of the glow times its colour. How strong a lamp is stays in the material.
+`emissive.png` holds the picture of the glow times its colour. How strong a lamp is stays in the material. A weak colour
+with a great strength is drawn as bright as it can be, and the strength is lowered to match. So if you use the ZIP
+without the model, take the strength from the material in the new GLB (`emissiveStrength`, or 1 if it names none), not
+from the old one.
 
 The input can be GLB, STL or PLY, an OBJ that names no colour file (`.mtl`), or a glTF that holds everything inside. An
 OBJ that names one, or a glTF that needs other files next to it, has to be exported as GLB first. The result is always
@@ -38,12 +42,12 @@ a GLB.
 
 ## What stays the same
 
-- Parts, bones, movements, cameras and notes stay, and so do extensions that the bake does not know. "Limits" and
-  "Rare cases" name the few movements that do not.
+- Meshes, bones, movements, cameras and notes stay, and so do extensions that the bake does not know. "Limits" and
+  "Rare cases" name the few movements that do not, and "Materials" says which parts of a mesh become one.
 - Some bumps and glows cannot go into the maps. They keep their old picture and layout in the model, and the map is flat
   or black there. Bumps stay on brushed metal, where a clear coat or another look of the part has bumps of its own, and
-  where a movement changes them. A glow stays where a movement shifts its picture. Both stay where their picture cannot
-  be read.
+  where a movement or a click changes them. A glow stays where a movement or a click shifts its picture. Both stay where
+  their picture cannot be read.
 - Colours painted on corners go into the picture, but only the first set of them. If the file has more sets, they stay,
   and the first one becomes plain white.
 - If a file holds several looks to choose from, the maps belong to the one that it opens with. The others keep
@@ -56,9 +60,12 @@ The size saves the most time, so choose it first:
 - `--size 1024` is enough for the web, a phone or a small object on a page. Each map has a quarter of the pixels of the
   default, and the scene below took 15 seconds, not 38.
 - `--size 2048`, the default, is for a finished model that is seen on a monitor.
-- `--size 4096` is for a model that is seen from very near. It needs about 2.6 GB of memory.
+- `--size 4096` is for a model that is seen from very near. It needs about 2 GB of memory.
+- `--size 8192` is for a large model that is seen from very near on a strong computer. It needs 2.5 to 3.5 GB of memory,
+  and the finished model up to 1.4 GB of graphics memory, which phones and many browsers do not have.
 
-Twice the size takes two to three times as long, and from 2048 to 4096 about four times.
+Twice the size takes two to three times as long, and from 2048 on about four times. At 8192 the scene below takes about
+eleven minutes with `clean`.
 
 | `--quality` | For | What you see | Seconds at 1024 | At 2048 | At 4096 |
 | --- | --- | --- | --- | --- | --- |
@@ -86,13 +93,23 @@ since their pixels are seen larger: twice as many up to 1448 pixels, and four ti
   looks different. Mirrored halves on one place look the same, so they stay, and a picture that is turned, repeats or
   uses another layout is no reason for a new one. An overlap narrower than about one and a half pixels can go unseen,
   also with `keep`. If all pictures for a map lie on the kept layout as they are and have the size of the maps, they
-  come back pixel by pixel.
+  come back as they were, but for a step of 1 in 255 here and there. A factor, a strength or a bump whose direction is
+  not one long goes into the map.
   `auto` makes a new layout if a part has none, if a corner lies outside the picture, if a surface has no area in it, if
   the layout is smaller than a pixel, if surfaces that look different share pixels, or if the surfaces of the layout add
   up to more than 16 times the picture.
-- `--layout keep` is for pieces that lie on each other on purpose, such as mirrored halves. They share their pixels: the
-  surface drawn last gives the value, and all of them show it. It is refused if a part has no layout, if a corner lies
-  outside the picture, or if the surfaces of the layout add up to more than 16 times the picture.
+- Surfaces that share a place on a kept layout, such as mirrored halves or equal bolts, show one shade. If at least 2%
+  of the surface shares its place, the bake first tries on a small map how each is shaded. Where they are shaded alike,
+  which is usual, one of them gives the shade and the bake takes hardly longer. Where they are not, it draws the shade
+  of each for itself, and the map holds the average. That takes two to four times as long. If less than 2% shares its
+  place, the surface drawn last gives the shade.
+- If that average would be off by more than 25 of 255 on more than 2% of the surface, as with a wall picture that is
+  used in bright and in dark places, `auto` makes a new layout. The detail of the old one may be lost then:
+  `--layout keep` or `--occlusion keep` keeps it. With `--occlusion keep` or `none` nothing is tried, since no shade is
+  baked.
+- `--layout keep` uses the layout even if surfaces that look different share a place in it. The one drawn last then
+  gives the colour and the other values, and all of them show it. It is refused if a part has no layout, if a corner
+  lies outside the picture, or if the surfaces of the layout add up to more than 16 times the picture.
 - `--layout new` always makes a new one.
 - `--gap` is the room between two pieces of a new layout, 16 pixels if nothing is said. It gets smaller where it would
   take too much room from the pieces, as with very many pieces or small maps. The margin drawn around each piece is half
@@ -101,15 +118,16 @@ since their pixels are seen larger: twice as many up to 1448 pixels, and four ti
 ## Materials
 
 After a bake the colours are in the pictures, so most parts no longer need a material of their own. They share one, and
-a program can draw them faster. Materials that become one get the name `baked`.
+a program can draw them faster. Materials that become one get the name `baked`. Parts of one mesh that follow each other
+and share a solid material can also become one part, which a program draws in one step.
 
 Solid, cut-out, see-through and glass parts never share one. Nor do parts that differ in something that is not in the
 maps, such as how strong they glow or whether they are seen from both sides. A material that a movement or a click
 changes stays alone.
 
-`--materials keep` leaves every material under its name. Choose it in two cases:
+`--materials keep` leaves every material under its name, and every part on its own. Choose it in two cases:
 
-- A program finds the materials by their names.
+- A program finds the materials by their names, or the parts of a mesh by their place in it.
 - The file uses an extension of its own that names a material by a bare number. Merging cannot see such a number, and
   the parts may have moved to another material.
 
@@ -123,10 +141,15 @@ changes stays alone.
   repeats, loses its fine detail in the maps. Choose the size that the warning names, if it names one. It is an
   estimate: a wide `--gap` leaves less room for the pieces, and a larger size may be needed.
 - **Pieces are too small for a pixel**, with their share of the surface. They may show the colour around them. Choose a
-  larger `--size`, up to 4096.
+  larger `--size`, up to 8192.
+- **The pictures of this model take much graphics memory**, with the amount. This comes only above 4096. Old pictures
+  that stay in the model count too.
 - **Pixels are used by surfaces that look different there**, in their materials, in the colours of their corners or in
   the places of their pictures. This comes only with `keep`. Where such surfaces share a place, all show the look of one
   of them. Choose `auto` or `new`.
+- **Surfaces share their place with others that are shaded otherwise**, with their share of the surface. They show an
+  average. This comes with `keep`, where `auto` and `new` make a new layout, and with `auto` if the model falls into too
+  many pieces for a new layout of this size. Then choose a larger `--size`.
 - **Bumps or a glow stay on their old layout**, with the material and the reason. They look as before.
 - **Materials are left**, and in what they differ. Make that the same in a 3D program if you want fewer.
 - **Parts move apart**, or a mesh stands in several of them. See "Occlusion".
@@ -180,15 +203,16 @@ plate half as thick as the reach 75% of the light is left, under a thinner one o
 - Bake before you compress a model. One with mesh compression is refused, and so is one in which a picture that
   goes into the maps is packed only for graphics cards.
 - The factors of colour, roughness and metallic are 1 afterwards. So are the factor of the glow and the scale of the
-  bumps, if the model has any. Code that sets them now multiplies the maps. Only where a movement changes the colour or
-  the strength of a glow, these stay in the material, and the map holds the picture alone, or white if there is none.
+  bumps, if the model has any. Code that sets them now multiplies the maps. Only where a movement or a click changes the
+  colour or the strength of a glow, these stay in the material, and the map holds the picture alone, or white if there
+  is none.
 - The normal map is `+Y`, as glTF has it. For a program that expects `-Y`, invert its green channel.
 - A light map on top that holds the same soft shade darkens the model twice.
 - Other layouts keep their numbers. With a new layout, the old first one moves to the first free number if a picture
   still uses it. If none does, it is left out.
 - The pictures in the ZIP count from the top left, as the layout in the GLB does.
 - Uncompressed and with its smaller copies, each picture in the model takes about 22 MB of graphics memory at 2048
-  pixels, so 89 MB for all four. At 1024 it is a quarter of that, and at 4096 four times as much.
+  pixels, so 89 MB for all four. At 1024 it is a quarter of that, at 4096 four times as much, and at 8192 sixteen times.
 - The same model and settings give the same bytes on the same machine and Blender. On another system the pieces of a new
   layout may lie elsewhere.
 
@@ -216,6 +240,8 @@ plate half as thick as the reach 75% of the light is left, under a thinner one o
 - A copy that is pressed flat or to a point (a scale of 0) casts no shade on other parts. A part whose only copy is
   pressed flat gets no shade from other parts either.
 - The bake looks through up to 64 clear layers. What lies behind more of them casts no shade.
+- Lines, or another look of a part, can share a material with a part that is baked. They get a copy of it with the old
+  look. A movement of the material moves the copy too, but a click changes only the baked part.
 - Movements of the first set of corner colours are left out. With a new layout, a movement of the old first layout
   stays only if a picture still uses that layout.
 - With the old specular-glossiness extension, a viewer that reads it keeps the shine from there and gets the baked

@@ -25,7 +25,8 @@ SAMPLES = {"still": 32, "frame": 8}      # rays for each pixel; with denoising, 
 MOST_PIXELS = 4096 * 4096
 MOST_FACES = 1_000_000
 MOST_TRIANGLES = 5_000_000
-LARGEST_MAPS = 4096         # as in the contract of 3d.texture.bake
+LARGEST_MAPS = 8192         # as in the contract of 3d.texture.bake
+COMMON_MAPS = 4096          # the largest that phones and browsers can be expected to show
 TOO_FEW = 4                 # times fewer pixels than a part had, half the sharpness each way: the reply tells of more
 # Degrees around the model from its front, and above the ground.
 VIEWS = {"three-quarter": (35, 20), "front": (0, 0), "right": (90, 0), "back": (180, 0), "left": (270, 0), "top": (0, 90), "bottom": (0, -90)}
@@ -195,6 +196,22 @@ def bake_model(path, settings, out_dir):
             drawn, spots = bake.without_lines(model, shape, flat)
             thing, order, meshes, turns = bake.stage(model, drawn, spots)
             clear, plain = bake.dress(meshes, order, model, drawn, work, settings["near"], settings["reach"], stays)
+        group, parts, borrowed = None, ((0, 1),), None
+        if (props["layout"] == "kept" and settings["occlusion"] == "bake" and props["shared_pixels"]
+                and bake.stacked(spots, size)):
+            real, sheets = drawn[shape.whole], bake.sheets(shape, flat)
+            asked, several = bake.layers(sheets, flat, 256)
+            borrowed = round(bake.borrowed(thing, asked[real], len(several)), 3)
+            laid = _for_the_shade(model, shape, settings, borrowed)
+            if laid:
+                flat, places, gap, props = laid
+                spots = flat[real]
+                bake.lay(thing, spots, order)
+            else:
+                # not above one tile: 16 full layers of 2048 pixels already take 9 seconds to sort
+                group, parts = bake.layers(sheets, flat, min(size, bake.TILE))
+                group, props["borrowed_shade"] = group[real], borrowed
+        with _damaged():
             # the ZIP always has six maps, but the model only those that show something on it
             bumpy, glows = _has_bumps_and_glow(model, plain, stays, settings["materials"] == "merge")
             if props["layout"] == "new":        # with a kept one the writer reads no other picture
@@ -214,18 +231,22 @@ def bake_model(path, settings, out_dir):
         if min(sides.values(), default=most) < most:
             borders = bake.crossed(model, drawn, spots, size, looks["borders"], stays)
         rays = bake.rays(settings["quality"], size) if settings["occlusion"] == "bake" else 0
-        files, kept = {}, {}
+        files, three = {}, []
         for name, rows in bake.maps(thing, size, max(1, gap // 2), clear, plain, looks, rays, settings["occlusion"],
-                                    borders):
+                                    borders, group, parts):
             files[name] = _as_png(rows)         # at once, since the numbers of all maps together take much memory
             if name in ("occlusion", "roughness", "metallic"):
-                kept[name] = rows
+                three.append(rows)
+            del rows                            # else it is still held while the next one is drawn
+            if len(three) == 3:
+                packed = _as_png(np.dstack(three))
+                three.clear()
         tiny, share = bake.tiny(model, shape, drawn, flat, size)
-        notes = [_replaced(model, settings, props), _mixed(model, drawn, spots, settings, stays),
+        notes = [_replaced(model, settings, props, borrowed), _mixed(model, drawn, spots, settings, stays),
+                 _averaged(settings, props),
                  _blurred(bake.detail(model, drawn, spots, pictures), size), _too_small(tiny, share, size),
                  unshaded, *_exceptions(model, settings, props, stays)]
         notes = [note for note in notes if note]        # the other values of the reply are not printed
-        packed = _as_png(np.dstack([kept[name] for name in ("occlusion", "roughness", "metallic")]))
         staged = {name: os.path.join(work, name) for name in ("model.glb", "maps.zip")}
         with zipfile.ZipFile(staged["maps.zip"], "w") as archive:       # PNG is compressed already
             for name, data in files.items():
@@ -240,6 +261,8 @@ def bake_model(path, settings, out_dir):
         if differ:
             differ = ", ".join(map(bake.one_line, differ))      # an extension has its name from the file
             notes.append(f"{materials} materials are left; parts of the same kind differ in: {differ}")
+        if heavy := _heavy(staged["model.glb"], size):
+            notes.append(heavy)
         outs = {name: os.path.join(out_dir, name) for name in staged}
         for name, out in outs.items():
             os.replace(staged[name], out)
@@ -256,7 +279,6 @@ def _choose_layout(model, shape, settings, stays):
 
     Returns the places from the bottom left, those that go into the file for each part, the gap and what to report."""
     import bake
-    import unwrap
     size, keep = settings["size"], settings["layout"] == "keep"
     flat, found = None, "a new layout was asked for"
     if settings["layout"] != "new":
@@ -267,8 +289,17 @@ def _choose_layout(model, shape, settings, stays):
         return flat, places, settings["gap"], {"pieces": pieces, "layout": "kept", "shared_pixels": found}
     if keep:
         raise Stop("model.layout-unusable", found, "choose the layout auto or new")
+    return _new_layout(model, shape, settings, found)
+
+
+def _new_layout(model, shape, settings, reason):
+    """A new layout, and the reason for it in the reply. Returns the same as _choose_layout."""
+    import bake
+    import unwrap
+    size = settings["size"]
     copy, flat, pieces, gap = unwrap.lay_out(shape, "medium", size, settings["gap"])
     if flat is None:
+        bpy.data.meshes.remove(copy.data)
         raise Stop("model.too-many-pieces", "this model falls into too many pieces for maps of this size",
                    "choose a larger size")
     # no two pieces should share a pixel now, but the reply tells what is and not what should be
@@ -282,16 +313,38 @@ def _choose_layout(model, shape, settings, stays):
     bpy.data.meshes.remove(copy.data)       # the bake has an object of its own
     places = shape.every(flat) * (1, -1) + (0, 1)       # glTF counts from the top
     places = np.split(places, np.cumsum([len(part.corners) for part in model.parts])[:-1])
-    return flat, places, gap, {"pieces": pieces, "layout": "new", "shared_pixels": shared, "reason": found, "gap": gap}
+    return flat, places, gap, {"pieces": pieces, "layout": "new", "shared_pixels": shared, "reason": reason, "gap": gap}
 
 
-def _replaced(model, settings, props):
-    """What to say when the model's own layout was not kept, or None."""
+def _for_the_shade(model, shape, settings, share):
+    """A new layout where auto makes one because too much of the surface would get a wrong shade, else None."""
+    import bake
+    if settings["layout"] != "auto" or share <= bake.MOST_BORROWED:
+        return None
+    try:
+        return _new_layout(model, shape, settings, f"{share:.1%} of the surface would get the shade of other places")
+    except Stop:        # no room for so many pieces, and the model's own layout serves for all but the shade
+        return None
+
+
+def _replaced(model, settings, props, share):
+    """What to say when the model's own layout was not kept, or None. share is set where only the shade was wrong."""
     # A model without any layout has lost nothing, and with new the user asked for it.
     if (settings["layout"] != "auto" or props["layout"] != "new"
             or not any("TEXCOORD_0" in part.primitive["attributes"] for part in model.parts)):
         return None
-    return f"the model's own layout was replaced: {props['reason']}"
+    return (f"the model's own layout was replaced: {props['reason']}"
+            + ("" if share is None else "; the layout keep or the occlusion keep keeps more detail"))
+
+
+def _averaged(settings, props):
+    """What to say when a kept layout gives much of the surface a shade that is not its own, or None."""
+    import bake
+    share = props.get("borrowed_shade", 0)
+    if share <= bake.MOST_BORROWED:
+        return None
+    return (f"{share:.1%} of the surface shares its place with surfaces that are shaded otherwise, so it shows an"
+            " average; choose " + ("the layout auto or new" if settings["layout"] == "keep" else "a larger size"))
 
 
 def _mixed(model, drawn, spots, settings, stays=({}, {})):
@@ -310,7 +363,7 @@ def _blurred(parts, size):
         return round(max((held / max(room * size ** 2, 1) for held, room in parts), default=0), 3)
     if times(size) <= TOO_FEW:
         return None
-    larger = [other for other in (2048, LARGEST_MAPS) if other > size]
+    larger = [other for other in (2048, COMMON_MAPS, LARGEST_MAPS) if other > size]
     enough = next((other for other in larger if times(other) <= TOO_FEW), None)
     advice = (f"choose the size {enough} to keep most of it" if enough else
               f"the size {LARGEST_MAPS} keeps more of it, but not all" if larger else
@@ -319,6 +372,26 @@ def _blurred(parts, size):
     lost = f"about {times(size):.0f}" if times(size) <= 1000 else "more than 1000"
     return (f"a part of this model gets {lost} times fewer pixels in the maps than its own colour picture has for it,"
             f" so fine detail is lost; {advice}")
+
+
+def _heavy(path, size):
+    """What to say when the pictures in the finished model may be too much for the graphics memory of a viewer, or None.
+
+    All of them count, also old ones that stay. A viewer unpacks each to 4 bytes a pixel, and its smaller copies take a
+    third more."""
+    import bake
+    import glb
+    if size <= COMMON_MAPS:
+        return None
+    model, pixels = glb.Model(path), 0
+    for image in model.json["images"]:
+        try:
+            content = model._inside(image["uri"]) if "uri" in image else model._view(image["bufferView"])
+            pixels += math.prod(bake._measure(io.BytesIO(content), ""))
+        except bake.DAMAGE:         # one that cannot be opened here is not counted, and a note refuses nothing
+            continue
+    return (f"the pictures of this model take about {pixels * 4 * 4 / 3 / 1e9:.1f} GB of graphics memory in a viewer;"
+            f" phones and many browsers do not have that, so choose the size {COMMON_MAPS} for them")
 
 
 def _too_small(tiny, share, size):
