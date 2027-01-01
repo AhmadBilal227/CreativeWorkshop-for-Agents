@@ -60,13 +60,14 @@ The size saves the most time, so choose it first:
 - `--size 1024` is enough for the web, a phone or a small object on a page. Each map has a quarter of the pixels of the
   default, and the scene below took 15 seconds, not 38.
 - `--size 2048`, the default, is for a finished model that is seen on a monitor.
-- `--size 4096` is for a model that is seen from very near. It needs about 2 GB of memory.
+- `--size 4096` is for a model that is seen from very near. It needs about 2 GB of memory for a small model. Many
+  triangles take more: a chess set with 574,000 needed 3.8 GB at 2048.
 - `--size 8192` is for a large model that is seen from very near on a strong computer. It needs 2.5 to 3.5 GB of memory,
   and the finished model about 1.4 GB of graphics memory, more with old pictures that stay. Phones and many browsers may
   not have that.
 
-Twice the size takes two to three times as long, and from 2048 on about four times. At 8192 the scene below takes about
-eleven minutes with `clean`.
+Twice the size takes two to three times as long, and from 2048 on about four times. At 8192 the scene below takes about ten
+minutes with `clean`.
 
 | `--quality` | For | What you see | Seconds at 1024 | At 2048 | At 4096 |
 | --- | --- | --- | --- | --- | --- |
@@ -76,7 +77,7 @@ eleven minutes with `clean`.
 | `finest` | Dark, tight models, or maps to work on | No grain for a keen eye either | 47 | 95 | 440 |
 
 The seconds are rough, for an open scene of 5,500 triangles on four threads of a laptop with an M4 Pro. A model that
-nothing shades, such as a cube, is done sooner: it took 4 seconds with the defaults.
+nothing shades, such as a plain cube, is done sooner: it took 4 seconds with the defaults.
 
 For each pixel of the occlusion `draft` shoots 8 rays, `fast` 32, `clean` 64 and `finest` 256. Smaller maps get more,
 since their pixels are seen larger: twice as many up to 1448 pixels, and four times as many up to 724.
@@ -128,11 +129,13 @@ Solid, cut-out, see-through and glass parts never share one. Nor do parts that d
 maps, such as how strong they glow or whether they are seen from both sides. A material that a movement or a click
 changes stays alone.
 
-`--materials keep` leaves every material under its name, and every part on its own. Choose it in two cases:
+`--materials keep` leaves every material under its name, and every part on its own. Choose it in three cases:
 
 - A program finds the materials by their names, or the parts of a mesh by their place in it.
 - The file uses an extension of its own that names a material by a bare number. Merging cannot see such a number, and
   the parts may have moved to another material.
+- A room and the things in it are one mesh, and you draw the model with `3d.render.still` or `3d.render.frames`. If
+  they share one material, the things can lose their shadows there.
 
 ## Warnings
 
@@ -140,9 +143,10 @@ changes stays alone.
 
 - **The model's own layout was replaced**, and why. The maps fit the new layout, so there is nothing to do, unless you
   have pictures outside the file that were made for the old one.
-- **A part gets many times fewer pixels than its own colour picture has for it.** A large old picture, or one that
-  repeats, loses its fine detail in the maps. Choose the size that the warning names, if it names one. It is an
-  estimate: a wide `--gap` leaves less room for the pieces, and a larger size may be needed.
+- **A part gets more than 2 times fewer pixels than its own pictures have for it.** A large old picture, or one that
+  repeats, loses its fine detail in the maps. All pictures that go into the maps count, the bumps too, and the one that
+  loses most is told. Choose the size that the warning names, if it names one. It is an estimate: a wide `--gap` leaves
+  less room for the pieces, and a larger size may be needed.
 - **Pieces are too small for a pixel**, with their share of the surface. They may show the colour around them. Choose a
   larger `--size`, up to 8192.
 - **The pictures of this model take much graphics memory**, with the amount. This comes only above 4096. Old pictures
@@ -155,7 +159,9 @@ changes stays alone.
   average. With `keep`, choose `auto` or `new`. With `auto` it comes only if no new layout could be made: the model
   falls into too many pieces for this size, or a picture that stays in the file names its layout by a broken number. The
   warning says which, and what to do.
-- **Bumps or a glow stay on their old layout**, with the material and the reason. They look as before.
+- **Bumps or a glow stay on their old layout**, with the material and the reason. They look as before. With a kept
+  layout the warning says that they are not in `normal.png` or `emissive.png`: the model still shows them, the ZIP does
+  not.
 - **Materials are left**, and in what they differ. Make that the same in a 3D program if you want fewer.
 - **Parts move apart**, or a mesh stands in several of them. See "Occlusion".
 - **A mesh is shown mirrored**, and its bumps had another layout. It gets no tangents, since three.js reads them wrongly
@@ -200,6 +206,10 @@ black under it. The default is a ten-thousandth of the longest side: 0.4 mm on a
 float higher. The price is the shade that close to every crease: at 256 pixels, 0.01 turned the first row of
 pixels at the foot of a wall white and made the second much lighter. Even with 0, surfaces closer than a
 hundred-thousandth of the longest side do not shade each other.
+
+A dark patch with nothing above it can come from a stray surface that floats there with its back to you. A viewer leaves
+it out if its material is one-sided, but it shades what is under it like any other. Delete it in a 3D program, or raise
+`--near` above its distance.
 
 Where one part stands exactly on another, the top and the sides of that part shade the surface hidden under it. Under a
 plate half as thick as the reach 75% of the light is left, under a thinner one or a table leg less.

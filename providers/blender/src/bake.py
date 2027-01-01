@@ -334,23 +334,26 @@ def _way(model, part, info):
             sampler.get("wrapT", 10497), sampler.get("magFilter") == 9728]
 
 
-def detail(model, drawn, flat, pictures):
-    """For each part with a picture of its colour, how many pixels of it the part shows, and its share of the maps.
+def detail(model, drawn, flat, pictures, stays):
+    """For each picture that a part shows in the maps, how many of its pixels the part shows, and its share of the maps.
 
-    From sizes only: pictures is what check_pictures returned. A pixel that is shown twice counts twice. A part that
-    shows more than a number can hold is left out."""
+    From sizes only: pictures is what check_pictures returned, and stays what the function of that name did. A pixel
+    that is shown twice counts twice. A part that shows more than a number can hold is left out."""
     areas = np.zeros(len(drawn))
     areas[drawn] = unwrap._areas(flat)
     ends, found = np.cumsum([len(part.corners) for part in model.parts])[:-1], []
-    for part, own, room in zip(model.parts, np.split(drawn, ends), np.split(areas, ends)):
-        info = _pictures(model, part)
-        spots = model.spots(part, info[0]) if info else None
-        size, ways = (None, None) if spots is None else pictures[info[0]["index"]]
-        if size:            # a null in place of a number names no picture
-            spots = np.where(np.equal(ways, 33071), np.clip(spots, 0, 1), spots)    # past its edge it only goes on
-            held = unwrap._areas(spots[part.corners[own]] * size).sum()
-            if np.isfinite(held):
-                found.append((float(held), float(room[own].sum())))
+    rows = list(zip(model.parts, np.split(drawn, ends), np.split(areas, ends)))
+    for way in ("colour", "values", "bumps", "glow"):
+        for (part, own, room), infos in zip(rows, _shown(model, way, stays)):
+            for info in infos:
+                if _way(model, part, info) is None:
+                    continue
+                size, ways = pictures[info["index"]]
+                spots = model.spots(part, info)
+                spots = np.where(np.equal(ways, 33071), np.clip(spots, 0, 1), spots)    # past its edge it only goes on
+                held = unwrap._areas(spots[part.corners[own]] * size).sum()
+                if np.isfinite(held):
+                    found.append((float(held), float(room[own].sum())))
     return found
 
 
@@ -429,6 +432,15 @@ def _pictures(model, part, way="colour"):
     holder, picture, _ = glb._slot(model._material(part.primitive))
     matter = model.matter(part)
     return [info for info in ((matter.shine, matter.shade) if way == "values" else (holder.get(picture),)) if info]
+
+
+def _shown(model, way, stays):
+    """For each part a list of the pictures that this way out shows on it. It can hold None for the bumps and the glow.
+
+    stays is what the function of that name returned: a picture that stays in the file is not in the maps."""
+    return ([[info] for info, _ in _glows(model, stays)] if way == "glow" else
+            [[_bumps(model, part, stays)] for part in model.parts] if way == "bumps" else
+            [_pictures(model, part, way) for part in model.parts])
 
 
 def tiny(model, shape, drawn, flat, size):
@@ -1154,10 +1166,7 @@ def passes(model, pictures, size, way, most, stays=({}, {})):
     look at the middles of its pixels, and it comes back as it was. More would only blur it. pictures is what
     check_pictures returned, and stays what the function of that name did."""
     sides, painted = set(), False
-    shown = ([[info] for info, _ in _glows(model, stays)] if way == "glow" else
-             [[_bumps(model, part, stays)] for part in model.parts] if way == "bumps" else
-             [_pictures(model, part, way) for part in model.parts])
-    for part, infos in zip(model.parts, shown):
+    for part, infos in zip(model.parts, _shown(model, way, stays)):
         painted |= way in ("colour", "clear") and "COLOR_0" in part.primitive["attributes"]
         for info in infos:
             if _way(model, part, info) is None or pictures[info["index"]] is None:      # such bumps or glow stay

@@ -27,7 +27,9 @@ MOST_FACES = 1_000_000
 MOST_TRIANGLES = 5_000_000
 LARGEST_MAPS = 8192         # as in the contract of 3d.texture.bake
 COMMON_MAPS = 4096          # the largest that phones and browsers can be expected to show
-TOO_FEW = 4                 # times fewer pixels than a part had, half the sharpness each way: the reply tells of more
+# Times fewer pixels than a picture had for a part: the reply tells of more. 2 are 1.4 times less sharp in each
+# direction. Above that an eye sees it side by side: at 2.3 the weave of a cloth was gone, at 3.8 leather looked softer.
+TOO_FEW = 2
 # Degrees around the model from its front, and above the ground.
 VIEWS = {"three-quarter": (35, 20), "front": (0, 0), "right": (90, 0), "back": (180, 0), "left": (270, 0), "top": (0, 90), "bottom": (0, -90)}
 DAMAGED = "some corners of this model have no place"
@@ -249,8 +251,8 @@ def bake_model(path, settings, out_dir):
                 three.clear()
         tiny, share = bake.tiny(model, shape, drawn, flat, size)
         notes = [_replaced(model, settings, props, borrowed), _mixed(model, drawn, spots, settings, stays),
-                 averaged, _blurred(bake.detail(model, drawn, spots, pictures), size), _too_small(tiny, share, size),
-                 unshaded, *_exceptions(model, settings, props, stays)]
+                 averaged, _blurred(bake.detail(model, drawn, spots, pictures, stays), size),
+                 _too_small(tiny, share, size), unshaded, *_exceptions(model, settings, props, stays)]
         notes = [note for note in notes if note]        # the other values of the reply are not printed
         staged = {name: os.path.join(work, name) for name in ("model.glb", "maps.zip")}
         with zipfile.ZipFile(staged["maps.zip"], "w") as archive:       # PNG is compressed already
@@ -361,9 +363,9 @@ def _mixed(model, drawn, spots, settings, stays=({}, {})):
 
 
 def _blurred(parts, size):
-    """What to say when the maps have far fewer pixels for a part than its own colour picture, or None.
+    """What to say when the maps have far fewer pixels for a part than one of its own pictures, or None.
 
-    parts is what bake.detail returned. Only the part that loses most is told."""
+    parts is what bake.detail returned. Only the part and the picture that lose most are told."""
     def times(size):        # a part without room still shows one pixel
         return round(max((held / max(room * size ** 2, 1) for held, room in parts), default=0), 3)
     if times(size) <= TOO_FEW:
@@ -373,9 +375,10 @@ def _blurred(parts, size):
     advice = (f"choose the size {enough} to keep most of it" if enough else
               f"the size {LARGEST_MAPS} keeps more of it, but not all" if larger else
               "even the largest size loses some of it")
+    lost = times(size)
     # A corner that lies far outside by mistake gives a figure of many digits.
-    lost = f"about {times(size):.0f}" if times(size) <= 1000 else "more than 1000"
-    return (f"a part of this model gets {lost} times fewer pixels in the maps than its own colour picture has for it,"
+    lost = "more than 1000" if lost > 1000 else f"about {lost:.0f}" if lost >= 10 else f"about {lost:.1f}"
+    return (f"a part of this model gets {lost} times fewer pixels in the maps than its own pictures have for it,"
             f" so fine detail is lost; {advice}")
 
 
@@ -471,19 +474,22 @@ def _exceptions(model, settings, props, stays):
             yield f"the parts of this model count as {groups} groups that move apart, which do not shade each other"
         yield _told(meshes, "mesh", several, "{} stands in parts that move apart; its shade is that of its first copy",
                     "{} stand in parts that move apart; their shade is that of their first copy")
-    if props["layout"] == "new":        # a kept layout is no old one
-        # Only what somebody sees is told: a clear coat can be the reason where the material itself has no bumps, and a
-        # picture of the glow can stay where nothing glows. One that cannot be read may show something.
-        looks = [(part.primitive.get("material"), part) for part in model.parts]
-        bumpy = {number for number, part in looks
-                 if number in stays[0] and bake._shows(model, part, model.matter(part).bumps) is not False}
-        bright = {number for number, part in looks if number in stays[1] and any(model.lamp(part)[0])}
-        for what, reasons, seen in (("the bumps of {} stay on their old layout", stays[0], bumpy),
-                                    ("the glow of {} stays on its old layout", stays[1], bright)):
-            kept = {number: reason for number, reason in reasons.items() if number in seen}
-            for reason in dict.fromkeys(kept.values()):
-                yield _told(model.json["materials"], "material", [number for number in kept if kept[number] == reason],
-                            f"{what}: {reason}", f"{what}, each for this reason: {reason}")
+    # Only what somebody sees is told: a clear coat can be the reason where the material itself has no bumps, and a
+    # picture of the glow can stay where nothing glows. One that cannot be read may show something.
+    looks = [(part.primitive.get("material"), part) for part in model.parts]
+    bumpy = {number for number, part in looks
+             if number in stays[0] and bake._shows(model, part, model.matter(part).bumps) is not False}
+    bright = {number for number, part in looks if number in stays[1] and any(model.lamp(part)[0])}
+    words = (("the bumps of {} stay on their old layout", ": ", ""),
+             ("the glow of {} stays on its old layout", ": ", ""))
+    if props["layout"] == "kept":       # it is no old one, but the files of the ZIP lack what stays
+        words = (("the bumps of {} are not in normal.png", ", since ", "; the model keeps their own picture"),
+                 ("the glow of {} is not in emissive.png", ", since ", "; the model keeps its own picture"))
+    for (what, since, end), reasons, seen in zip(words, stays, (bumpy, bright)):
+        kept = {number: reason for number, reason in reasons.items() if number in seen}
+        for reason in dict.fromkeys(kept.values()):
+            yield _told(model.json["materials"], "material", [number for number in kept if kept[number] == reason],
+                        f"{what}{since}{reason}{end}", f"{what}, each for this reason: {reason}{end}")
     mirrored, stretched = bake.poses(model)
     # Flat bumps are right on each copy, and so are those that come back as they were, as relief has it.
     turned = {part.mesh for part in model.parts if (info := bake._bumps(model, part, stays))
@@ -935,8 +941,9 @@ def _mend():
     Surfaces that are there twice shade each other black, so a ray passes a surface it meets at once.
     Surfaces made to be seen from the front only would hide what is behind them. If they face inwards, as the
     walls of a room or the black shell around a cartoon figure do, they would also keep out the light.
+    Each material of each mesh is judged by itself, since a room can share one with what stands in it.
     """
-    keys, skins, inward = [], [], set()
+    keys, skins, slots, inward = [], [], {}, set()
     for thing, points in _surfaces():
         mixed = np.zeros(len(points), np.uint64)
         for axis in range(3):
@@ -944,14 +951,25 @@ def _mend():
             mixed ^= mixed >> np.uint64(31)
         sides = _read(thing.data.polygons, "loop_start", np.int32)
         keys.append(np.add.reduceat(mixed[_read(thing.data.loops, "vertex_index", np.int32)], sides))      # the same for the same corners in any order
-        names = np.array([slot.material.name if slot.material else "" for slot in thing.material_slots] or [""])
-        index = np.minimum(_read(thing.data.polygons, "material_index", np.int32), len(names) - 1)
-        skins.append(names[index])
+        mesh = thing.original.data          # many objects can share it, and with it its materials
+        numbers = np.array([slots.setdefault((mesh, n), len(slots)) for n in range(len(thing.material_slots) or 1)])
+        index = np.minimum(_read(thing.data.polygons, "material_index", np.int32), len(numbers) - 1)
+        skins.append(numbers[index])
         area, facing, middle = (_read(thing.data.polygons, name, np.float32, width) for name, width in (("area", 1), ("normal", 3), ("center", 3)))
-        volume = np.bincount(index, area * (facing * (middle - middle.mean(0))).sum(1) / 3, len(names))
-        inward.update(names[volume < -0.01 * np.bincount(index, area, len(names)) ** 1.5].tolist())
+        volume = np.bincount(index, area * (facing * (middle - middle.mean(0))).sum(1) / 3, len(numbers))
+        inward.update(numbers[volume < -0.01 * np.bincount(index, area, len(numbers)) ** 1.5].tolist())
     _, which, times = np.unique(np.concatenate(keys), return_inverse=True, return_counts=True)
     two_sided = set(np.concatenate(skins)[times[which] > 1].tolist())         # front and back are both there
+    looks, copies = {}, {}          # what each material needs, and the copies of those that need two things at once
+    for (mesh, n), number in slots.items():
+        material = dict(enumerate(mesh.materials)).get(n)       # a slot can be empty, and a mesh can have none
+        if material and material.use_backface_culling:
+            look = number in two_sided, number in inward
+            if looks.setdefault(material, look) != look:
+                if (material, look) not in copies:
+                    copies[material, look] = material.copy()
+                mesh.materials[n] = copies[material, look]
+                looks[mesh.materials[n]] = look
     for material in bpy.data.materials:
         exit = material.node_tree and material.node_tree.get_output_node("CYCLES")
         if not exit or not exit.inputs["Surface"].is_linked:
@@ -971,9 +989,10 @@ def _mend():
 
         ray = nodes.new("ShaderNodeLightPath").outputs
         through = sum_up("LESS_THAN", ray["Ray Length"], 1e-5)
-        if material.use_backface_culling and material.name not in two_sided:
+        both, inwards = looks.get(material, (False, False))
+        if material.use_backface_culling and not both:
             through = sum_up("MAXIMUM", through, nodes.new("ShaderNodeNewGeometry").outputs["Backfacing"])
-            if material.name in inward:
+            if inwards:
                 through = sum_up("MAXIMUM", through, sum_up("SUBTRACT", 1, ray["Is Camera Ray"]))
         link(through, mix.inputs[0])
         link(surface, mix.inputs[1])

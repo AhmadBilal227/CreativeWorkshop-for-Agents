@@ -2087,20 +2087,19 @@ class BakeTests(test_adapter.UnwrapTests):
     def test_lost_detail_is_told_in_a_warning(self):
         square = np.reshape(plate(0), (-1, 3))[:, [0, 2]] * 0.8 + 0.1
         colour, one = self.core(baseColorTexture={"index": 0}), {"TEXCOORD_0": square}
-        said = ("a part of this model gets {} times fewer pixels in the maps than its own colour picture has for "
-                "it, so fine detail is lost; ")
+        said = ("a part of this model gets {} times fewer pixels in the maps than its own pictures have for it, so "
+                "fine detail is lost; ")
         choose = said + "choose the size {} to keep most of it"
         never = said + "the size 8192 keeps more of it, but not all"
         other = self.core(baseColorTexture={"index": 0, "texCoord": 1})
         cases = {
             "64 times": ((1024, 1024), colour, one, {}, choose.format("about 64", 2048)),
-            "2048 leaves just 4 times": ((8192, 2048), colour, one, {}, choose.format("more than 1000", 2048)),
-            "only the largest": ((8192, 2056), colour, one, {}, choose.format("more than 1000", 4096)),
-            "just 4 times": ((256, 256), colour, one, {}, None),        # a clean layout, at half the picture's size
-            "a hair more": ((257, 256), colour, one, {}, choose.format("about 4", 2048)),
+            "2048 leaves just 2 times": ((4096, 2048), colour, one, {}, choose.format("about 512", 2048)),
+            "2048 leaves a hair more": ((4096, 2056), colour, one, {}, choose.format("about 514", 4096)),
+            "just 2 times": ((256, 128), colour, one, {}, None),
+            "a hair more": ((257, 128), colour, one, {}, choose.format("about 2.0", 2048)),
+            "more than that": ((256, 154), colour, one, {}, choose.format("about 2.4", 2048)),
             "a tiny picture": ((4, 4), colour, one, {}, None),
-            "no picture of the colour": ((1024, 1024), {"occlusionTexture": {"index": 0}}, one, {"occlusion": "keep"},
-                                         None),
             "larger maps": ((512, 512), colour, one, {"size": 512}, None),      # maps of 128 would lose detail
             # the picture is read through a layout of its own, where the plate has a quarter of the room
             "another layout": ((1024, 1024), other, {**one, "TEXCOORD_1": square / 2}, {"layout": "keep"},
@@ -2119,6 +2118,44 @@ class BakeTests(test_adapter.UnwrapTests):
                 self.assertEqual(len(notes), 1)
                 self.assertTrue(notes[0].endswith(want.format(0, 2048).split("; ")[1]), notes)
 
+    def test_every_picture_that_goes_into_the_maps_can_lose_detail(self):
+        square = np.reshape(plate(0), (-1, 3))[:, [0, 2]] * 0.8 + 0.1
+        pictures = [self.inside(png("white", size))["images"][0] for size in ((1024, 1024), (256, 256))]
+        fine, coarse, lit = {"index": 0}, {"index": 1}, [1, 1, 1]
+        shine, apart = self.core(metallicRoughnessTexture=fine), {"index": 0, "texCoord": 1}
+        small = {"index": 0, "extensions": {"KHR_texture_transform": {"scale": [0.25, 0.25]}}}
+        cases = {
+            "the bumps alone": ({"normalTexture": fine}, {}, "64"),
+            "bumps on a layout of their own": ({"normalTexture": apart}, {}, "16"),
+            "bumps through a transform of their own": ({"normalTexture": small}, {}, "4.0"),
+            "bumps that stop at their edge": ({"normalTexture": {"index": 2, "texCoord": 2}}, {}, "100"),
+            "the bumps have more than the colour": ({"normalTexture": fine, **self.core(baseColorTexture=coarse)}, {},
+                                                    "64"),
+            "the colour has more than the bumps": ({"normalTexture": coarse, **self.core(baseColorTexture=fine)}, {},
+                                                   "64"),
+            "a glow": ({"emissiveTexture": fine, "emissiveFactor": lit}, {}, "64"),
+            "the shine": (shine, {}, "64"),
+            "the shade": ({"occlusionTexture": fine}, {"occlusion": "keep"}, "64"),
+            "the shade has more than the shine": ({"occlusionTexture": fine, **self.core(
+                metallicRoughnessTexture=coarse)}, {"occlusion": "keep"}, "64"),
+            # what is not in the maps loses nothing in them
+            "a shade that the setting leaves out": ({"occlusionTexture": fine}, {}, None),
+            "a glow without light": ({"emissiveTexture": fine}, {}, None),
+            "bumps that stay": ({"normalTexture": fine, "extensions": {"KHR_materials_anisotropy": {}}}, {}, None),
+            "a glow that stays": ({"emissiveTexture": {"index": 3}, "emissiveFactor": lit}, {}, None),
+            "the picture of glass": ({"extensions": {"KHR_materials_transmission": {
+                "transmissionFactor": 1, "transmissionTexture": fine}}}, {}, None),
+            "bumps without a layout": ({"normalTexture": {"index": 0, "texCoord": 3}}, {}, None)}
+        places = {"TEXCOORD_0": square, "TEXCOORD_1": square / 2, "TEXCOORD_2": (square - 0.1) / 0.8 * 3 - 1}
+        for name, (skin, settings, want) in cases.items():
+            with self.subTest(name=name):
+                path = self.scene((plate(0), skin, places), images=[*pictures, {"uri": "data:image/png;base64,AAAA"}],
+                                  samplers=[{"wrapS": 33071, "wrapT": 33071}],
+                                  textures=[{"source": 0}, {"source": 1}, {"source": 0, "sampler": 0}, {"source": 2}])
+                notes = [note for note in self.warned(path, layout="keep", **settings) if "fewer pixels" in note]
+                self.assertEqual([re.search("gets about ([0-9.]+) times", note)[1] for note in notes],
+                                 [want] if want else [])
+
     def test_only_the_part_that_loses_most_is_told(self):
         square = np.reshape(plate(0), (-1, 3))[:, [0, 2]] * (0.4, 0.8) + 0.05
         pictures = [self.inside(png("white", size))["images"][0] for size in ((512, 512), (1024, 1024), (256, 256))]
@@ -2136,6 +2173,10 @@ class BakeTests(test_adapter.UnwrapTests):
                                   (2048, [(2 ** 26, 0.5)], "size 8192"), (4096, [(2 ** 26, 0.5)], "size 8192"),
                                   (4096, [(2 ** 28, 0.5)], "8192 keeps more of it, but not all"),
                                   (8192, [(2 ** 28, 0.5)], "even the largest size loses some of it"),
+                                  (1024, [(2 ** 20, 0.5)], None), (1024, [(1.2 * 2 ** 20, 0.5)], "about 2.4 times"),
+                                  (1024, [(1.2 * 2 ** 20, 0.5)], "size 2048"), (1024, [(2 ** 22, 0.5)], "size 2048"),
+                                  (1024, [(1.1 * 2 ** 22, 0.5)], "size 4096"),      # 2048 would leave 2.2 times
+                                  (1024, [(5 * 2 ** 20, 0.5)], "about 10 times"),
                                   # a part without room has one pixel at most, and no size mends that
                                   (1024, [(100.0, 0.0)], "about 100 times"),
                                   (1024, [(100.0, 0.0)], "8192 keeps more of it, but not all"),
@@ -4557,13 +4598,16 @@ class BakeTests(test_adapter.UnwrapTests):
                 glow, seen = self.maps(result)["emissive"], self.texels(result)
                 black = (seen.mesh == number)[:, None]
                 np.testing.assert_array_equal(glow[seen.row, seen.column], np.where(black, (0, 0, 0), (255, 0, 0)))
-                [note] = self.warned(path, layout="keep")
-                self.assertIn("look different there", note)
+                mixed, black = self.warned(path, layout="keep")
+                self.assertIn("look different there", mixed)
+                self.assertIn(f"the glow of material {number + 1} is not in emissive.png", black)
         # two black ones look the same, wherever they lie in the picture
         moved = {**one, "extensions": {"KHR_texture_transform": {"offset": [0.5, 0]}}}
         path = self.lamps(scene((square, turned), (square, moved)), f"0/{self.SCROLL}", f"1/{self.SCROLL}")
         props = self.bake(path)["mesh"]["props"]
-        self.assertEqual((props["layout"], props.get("warnings")), ("kept", None))
+        [black] = props["warnings"]
+        self.assertEqual(props["layout"], "kept")
+        self.assertIn("the glow of material 1 and material 2 is not in emissive.png", black)
         # Side by side, the picture that is not drawn does not blur the other, and the border still takes all passes.
         path = scene((square * (64.5 / 128, 1), one), (square * (63.5 / 128, 1) + (64.5 / 128, 0), turned))
         for what, sides in (((), [2]), ((f"1/{self.SCROLL}",), [1, 2])):
@@ -4889,13 +4933,16 @@ class BakeTests(test_adapter.UnwrapTests):
                 blue, seen = self.maps(result)["normal"][:, :, 2], self.texels(result)
                 np.testing.assert_allclose(blue[seen.row, seen.column],
                                            np.where(seen.mesh == number, 255, coded(0.6, 0.2, 0.77)[2]), atol=1)
-                [note] = self.warned(path, layout="keep")
-                self.assertIn("look different there", note)
+                mixed, flat = self.warned(path, layout="keep")
+                self.assertIn("look different there", mixed)
+                self.assertIn(f"the bumps of material {number + 1} are not in normal.png", flat)
         # two flat ones look the same, whatever their own bumps say
         other = {"index": 0, "scale": 2, "extensions": {"KHR_texture_transform": {"offset": [0.5, 0]}}}
         path = scene((square, {**bent, **coat}), (square, {"normalTexture": other, **coat}))
         props = self.bake(path)["mesh"]["props"]
-        self.assertEqual((props["layout"], props.get("warnings")), ("kept", None))
+        [flat] = props["warnings"]
+        self.assertEqual(props["layout"], "kept")
+        self.assertIn("the bumps of material 1 and material 2 are not in normal.png", flat)
         # Side by side, the picture that is not drawn does not blur the other, and the border still takes all passes.
         halves = square * (64.5 / 128, 1), square * (63.5 / 128, 1) + (64.5 / 128, 0)
         for more, sides in (({}, [2]), (coat, [1, 2])):
@@ -5970,19 +6017,25 @@ class BakeTests(test_adapter.UnwrapTests):
     def test_a_wall_of_other_shades_gets_a_layout_of_its_own(self):
         adapter._load_blender()
         import bake as source
+        import glb
+        import unwrap
         triangles, _, lists = self.stacked("a cup")
         skin = {"normalTexture": {"index": 0}, **self.core(baseColorTexture={"index": 0})}
-        painted = self.scene((triangles, skin, lists), **self.inside(png("red", (256, 256))))
+        painted = self.scene((triangles, skin, lists), **self.inside(png("red", (180, 180))))
         result = self.bake(painted, reach=0.1, gap=8)
         props = result["mesh"]["props"]
         share = re.fullmatch(r"(1\d\.\d)% of the surface would get the shade of other places", props["reason"])
         self.assertTrue(share, props)
         self.assertEqual((props["layout"], props["shared_pixels"]), ("new", 0))
         self.assertNotIn("borrowed_shade", props)
-        replaced, lost = props["warnings"]
+        replaced, *lost = props["warnings"]
         self.assertEqual(replaced, f"the model's own layout was replaced: {share[0]}; the layout keep or the occlusion "
                                    "keep keeps more detail")
-        self.assertIn("times fewer pixels", lost)           # the notes go by the new places
+        # The notes go by the new places. On the old ones it would be 180 pixels on 128, too little to be told.
+        model = glb.Model(result["mesh"]["path"])
+        before, after = (unwrap._areas(np.reshape(spots, (-1, 3, 2))).sum() * size ** 2 for spots, size in (
+            (lists["TEXCOORD_0"], 180), ([model.spots(part, {})[part.corners] for part in model.parts], 128)))
+        self.assertEqual(re.findall(r"gets about (\S+) times fewer pixels", " ".join(lost)), [f"{before / after:.1f}"])
         # from here on all is as if a new one had been asked for: the places, the shade, the bumps and the file
         asked = self.bake(painted, reach=0.1, gap=8, layout="new")
         for name in ("mesh", "maps"):
@@ -6048,12 +6101,14 @@ class BakeTests(test_adapter.UnwrapTests):
                     self.bake(path, reach=0.1)
                     self.assertEqual(len(set(looks)), want)
 
-    def plates(self, count, roof, low, side, size, large):
+    def plates(self, count, roof, low, side, size, large, step=0):
         """Equal plates on one place of the layout, of which only the last has a roof at this height, and a large one.
 
-        low and side say where they lie in a map of size pixels, and large is the side of the large one."""
+        low and side say where they lie in a map of size pixels, and large is the side of the large one. Each lies step
+        pixels further to the right than the one before."""
         square = np.reshape(plate(0), (-1, 3))[:, [0, 2]]
-        spots = [square * side + low] * count + [square * 8 + size - 10, square * large + (2, size - 2 - large)]
+        spots = [square * side + low + (step * n, 0) for n in range(count)]
+        spots += [square * 8 + size - 10, square * large + (2, size - 2 - large)]
         places = [np.add(plate(0), (4 * n, 0, 0)) for n in range(count)]
         places += [np.add(plate(roof, 3), (4 * count - 4, 0, 0)), np.add(plate(0, 20), (0, 0, 40))]
         return self.scene((np.concatenate(places), {}, {"TEXCOORD_0": np.concatenate(spots) / size}))
@@ -6065,9 +6120,11 @@ class BakeTests(test_adapter.UnwrapTests):
                 ("near the average", (0.02, 10, 0.4, 100, 4, 128, 80), 235),
                 ("not among the 32 that are asked", (0.02, 73, 0.1, 8, 40, 128, 30), 250),
                 ("smaller than a pixel of the question", (0.02, 8, 0.4, 400.6, 1.8, 512, 15), 235),
-                ("strips that hide each other in it", (0.02, 8, 0.4, (400.2, 400), (0.9, 40), 512, 15), 235)):
+                ("strips that hide each other in it", (0.02, 8, 0.4, (400.2, 400), (0.9, 40), 512, 15), 235),
+                # only the map has points on these two, and each has pixels of its own there
+                ("strips between the points it asks", (0.02, 2, 0.1, (400, 401.6), (40, 1.7), 512, 15, 4), 120)):
             with self.subTest(name=name):
-                count, _, low, side, size, _ = layout
+                _, _, low, side, size, *_ = layout
                 result = self.bake(self.plates(*layout), occlusion="bake", reach=reach, size=size)
                 x, y = (np.broadcast_to(low, 2) + np.broadcast_to(side, 2) / 2).astype(int)
                 self.assertEqual(result["mesh"]["props"]["layout"], "kept")
@@ -6998,7 +7055,16 @@ class BakeTests(test_adapter.UnwrapTests):
                   "the bumps of material 7 stay on their old layout: it is brushed metal, which follows the old"
                   " directions"]),
                 ("bumps only in the clear coat", [{"extensions": coat}], {}, new, []),
-                ("bumps that stay on a kept layout", named[:1], {}, keep, []),
+                # a kept layout is no old one, but the files of the ZIP lack what stays
+                ("bumps that stay on a kept layout", named[:1], {}, keep,
+                 [f"the bumps of Paint are not in normal.png, since {reason}; the model keeps their own picture"]),
+                ("two of them on a kept layout", named[:2], {}, keep,
+                 [f"the bumps of Paint and Rim are not in normal.png, each for this reason: {reason}; the model keeps"
+                  " their own picture"]),
+                ("bumps only in the clear coat, on a kept layout", [{"extensions": coat}], {}, keep, []),
+                ("a glow that stays on a kept layout", [sign], {"content": png("red")[:40]}, keep,
+                 ["the glow of Sign is not in emissive.png, since its glow picture cannot be read here; the model keeps"
+                  " its own picture"]),
                 ("a glow that stays", [sign], {"content": png("red")[:40]}, new,
                  ["the glow of Sign stays on its old layout: its glow picture cannot be read here"]),
                 ("a glow without light", [{**sign, "emissiveFactor": [0, 0, 0]}], {"content": png("red")[:40]}, new,
@@ -7117,8 +7183,9 @@ class BakeTests(test_adapter.UnwrapTests):
         result = self.bake(path, layout="new", size=256, quality="fast", materials="merge")
         props, (model, values) = result["mesh"]["props"], read_glb(result["mesh"]["path"])
         self.assertEqual((props["materials"], len(model["materials"])), (3, 3))
-        self.assertEqual(props["warnings"],
-                         ["3 materials are left; parts of the same kind differ in: one- or two-sided, the glow"])
+        lost, differ = props["warnings"]
+        self.assertIn("times fewer pixels", lost)           # four balls share the map, and one had pictures of its own
+        self.assertEqual(differ, "3 materials are left; parts of the same kind differ in: one- or two-sided, the glow")
         rng = np.random.default_rng(0)
         own, shares = rng.integers(0, 4 * len(points), 20000), rng.dirichlet((1, 1, 1), 20000)
         parts = [primitive for mesh in model["meshes"] for primitive in mesh["primitives"]]
@@ -7137,7 +7204,7 @@ class BakeTests(test_adapter.UnwrapTests):
         np.testing.assert_allclose(after.step, before.step, atol=2)
         self.assertLess(degrees(after.way, before.way).mean(), 0.6)
         kept = self.bake(path, layout="new", size=256, materials="keep")["mesh"]
-        self.assertEqual((kept["props"]["materials"], "warnings" in kept["props"]), (4, False))
+        self.assertEqual((kept["props"]["materials"], kept["props"]["warnings"]), (4, [lost]))
         model = read_glb(kept["path"])[0]
         self.assertEqual([skin["name"] for skin in model["materials"]], ["painted", "plain", "weak lamp", "sheet"])
         self.assertEqual(["TANGENT" in mesh["primitives"][0]["attributes"] for mesh in model["meshes"]],

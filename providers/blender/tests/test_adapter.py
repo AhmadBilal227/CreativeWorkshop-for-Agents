@@ -319,6 +319,84 @@ class RenderTests(unittest.TestCase):
         for view in ("front", "back", "top"):
             self.assert_red(self.draw(self.save("toon.gltf", json.dumps(model)), view=view))
 
+    def furnished(self, *parts, materials=1, nodes=None, sided=False, joined=False):
+        """A model with a mesh for each part, or one for all: (triangles, colour, number of its material).
+
+        All materials are alike."""
+        rows = [np.reshape(triangles, (-1, 3)) for triangles, *_ in parts]
+        colours = [[(*colour, 1)] * len(own) for (_, colour, _), own in zip(parts, rows)]
+        skin = {"pbrMetallicRoughness": {"metallicFactor": 0, "roughnessFactor": 1}, "doubleSided": sided}
+        nodes = nodes or [{"mesh": n} for n in range(len(parts))]
+        path = self.gltf(np.concatenate(rows), colours=np.concatenate(colours), materials=[skin] * materials,
+                         nodes=nodes, scenes=[{"nodes": list(range(len(nodes)))}])
+        with open(path, encoding="utf-8") as f:
+            model = json.load(f)
+        (places, paint), model["accessors"], model["meshes"], start = model["accessors"], [], [], 0
+        for n, ((_, _, number), own) in enumerate(zip(parts, rows)):
+            model["accessors"] += [{**places, "count": len(own), "byteOffset": start * 12,
+                                    "min": own.min(0).tolist(), "max": own.max(0).tolist()},
+                                   {**paint, "count": len(own), "byteOffset": start * 16}]
+            model["meshes"].append({"primitives": [{"attributes": {"POSITION": 2 * n, "COLOR_0": 2 * n + 1},
+                                                    "material": number}]})
+            start += len(own)
+        if joined:
+            model["meshes"] = [{"primitives": [part for mesh in model["meshes"] for part in mesh["primitives"]]}]
+            model["nodes"], model["scenes"] = [{"mesh": 0}], [{"nodes": [0]}]
+        return self.save("furnished.gltf", json.dumps(model))
+
+    def solid(self, low, high, inwards=False):
+        """The triangles of a box, which face outwards, or inwards as those of a room."""
+        corners = box(low, high)
+        return [corners[list(t)] for a, b, c, d in SIDES
+                for t in (((c, b, a), (d, c, a)) if inwards else ((a, b, c), (a, c, d)))]
+
+    def test_a_crate_keeps_its_shadow_in_a_room_of_the_same_material(self):
+        white = (0.8, 0.8, 0.8)
+        room, crate = self.solid((-2, -1, -2), (2, 1, 2), inwards=True), self.solid((-0.4, -0.99, -0.4), (0.4, 0, 0.4))
+        nodes = [{"mesh": n} for n in range(3)] + [{"mesh": 1, "translation": [1.2, 0, 0]}]     # two share one mesh
+
+        def parts(number):
+            return [(room, white, 0), (crate, white, number), (np.subtract(crate, (1.2, 0, 0)), white, number)]
+        bare = self.draw(self.furnished((room, white, 0)), view="top")
+        for way in (1, -1):         # whichever comes first keeps the material
+            with self.subTest(way=way):
+                two = self.draw(self.furnished(*parts(1)[::way], materials=2, nodes=nodes), view="top")
+                darker = bare[..., :3].min(2) - two[..., :3].min(2) > 15        # the crates and their shadows
+                self.assertGreater(darker.sum(), 300)
+                one = self.draw(self.furnished(*parts(0)[::way], nodes=nodes), view="top")
+                np.testing.assert_allclose(one, two, atol=3)
+                self.assertEqual(len(adapter.bpy.data.materials), 2)        # one for the room and one for all crates
+        for name, some, more in (("seen from both sides", parts(0), {"sided": True}), ("no room", parts(0)[1:], {})):
+            with self.subTest(name=name):
+                self.draw(self.furnished(*some, **more), view="top")
+                self.assertEqual(len(adapter.bpy.data.materials), 1)        # nothing is copied without need
+        # in one mesh each material is judged by itself
+        apart, joined = (self.draw(self.furnished(*parts(1), materials=2, joined=joined), view="top")
+                         for joined in (False, True))
+        np.testing.assert_allclose(joined, apart, atol=3)
+
+    def test_a_surface_without_a_material_stops_no_picture(self):
+        # the files that are opened here leave none, since the importers and _dress fill the gaps
+        adapter._load_blender()
+        data = adapter.bpy.data
+        adapter.bpy.ops.wm.read_factory_settings(use_empty=True)
+        skin = data.materials.new("skin")
+        for materials in ([], [None], [skin, None]):
+            mesh = data.meshes.new("plate")
+            mesh.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
+            for material in materials:
+                mesh.materials.append(material)
+            adapter.bpy.context.scene.collection.objects.link(data.objects.new("plate", mesh))
+        adapter._mend()
+        self.assertIn("MIX_SHADER", [node.type for node in skin.node_tree.nodes])
+
+    def test_a_card_in_a_room_of_the_same_material_does_not_bring_the_near_wall_back(self):
+        room = self.solid((-1, -1, -1), (1, 1, 1), inwards=True)
+        front = [(-0.5, -0.5, 0), (0.5, -0.5, 0), (0.5, 0.5, 0), (-0.5, -0.5, 0), (0.5, 0.5, 0), (-0.5, 0.5, 0)]
+        path = self.furnished((room, (1, 1, 1), 0), (front + front[::-1], (1, 0, 0), 0))
+        for view in ("front", "back"):
+            self.assert_red(self.draw(path, view=view))
+
     def test_a_picture_with_nothing_in_it_is_refused(self):
         self.refuse(self.wall(name="one-sided.gltf", material=self.red(doubleSided=False)), "model.nothing-visible", view="back", shadow=True)
         clear = {"pbrMetallicRoughness": {"baseColorFactor": [1, 0, 0, 0]}, "alphaMode": "BLEND"}

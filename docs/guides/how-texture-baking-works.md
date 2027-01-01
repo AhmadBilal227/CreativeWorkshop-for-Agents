@@ -66,7 +66,7 @@ the answers agree, but each ray costs time. Measured on one open scene at 2048 p
 | `clean` | 64 | 2 | 38 |
 | `finest` | 256 | 0.7 | 95 |
 
-With `clean` the shade is about three quarters of the work. If nothing shades the model, as with a cube, all levels but
+With `clean` the shade is more than half of the work. If nothing shades the model, as with a cube, all levels but
 `draft` stop after a quarter of the rays. Grain is not smoothed away, since that would blur thin creases too.
 
 ## Borders: passes, margins, filling
@@ -150,10 +150,11 @@ but the black lines were plain to see. Look at the worst place, not at the avera
 | --- | --- | --- |
 | Grain in dark places | Few rays | `--quality clean` or `finest` |
 | Stairs where two colours meet | `draft` looks only 4 times | `--quality fast` or above |
-| Blurred writing | Fewer pixels than in the old picture | The `--size` that the warning names |
+| Blurred writing, leather or cloth | Fewer pixels than in the old pictures | The `--size` that the warning names |
 | Lines at seams, only from far away | The pieces lie too close together | `--layout new`, or a larger `--gap` |
 | Bumps look like dents | The program expects green down | Invert the green channel |
 | Creases much too dark | The program adds a shade of its own | `--occlusion none` |
 | Black under a sticker | It floats higher than `--near` | Raise `--near` |
+| A dark patch under nothing | A stray surface floats there, seen from its back | Delete it, or raise `--near` |
 | A wrong shade in two places | They share a place in the layout | `--layout new` |
 | A program misses its materials | They were merged | `--materials keep` |
