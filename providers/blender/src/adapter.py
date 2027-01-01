@@ -212,14 +212,13 @@ def bake_model(path, settings, out_dir):
             real, sheets = drawn[shape.whole], bake.sheets(shape, flat)
             asked, several = bake.layers(sheets, flat, 256)
             borrowed, faint = bake.borrowed(thing, asked[real], len(several), plain)
-            borrowed = round(borrowed, 3)
             laid, averaged = _for_the_shade(model, shape, settings, borrowed, vet)
             if laid:
                 flat, places, gap, props = laid
                 spots = flat[real]
                 bake.lay(thing, spots, order)
             else:
-                props["borrowed_shade"] = borrowed
+                props["borrowed_shade"] = round(borrowed, 3)
                 if faint > bake.MOST_FAINT or bake.unasked(sheets, asked, flat, 256):
                     # not above one tile: 16 full layers of 2048 pixels already take 9 seconds to sort
                     group, parts = bake.layers(sheets, flat, min(size, bake.TILE))
@@ -390,7 +389,7 @@ def _blurred(parts, size):
     """What to say when the maps have far fewer pixels for a part than one of its own pictures, or None.
 
     parts is what bake.detail returned. Only the part and the picture that lose most are told."""
-    def times(size):        # a part without room still shows one pixel
+    def times(size):        # a part without room still shows one pixel. To three places: twice can come out a hair above 2
         return round(max((held / max(room * size ** 2, 1) for held, room in parts), default=0), 3)
     if times(size) <= TOO_FEW:
         return None

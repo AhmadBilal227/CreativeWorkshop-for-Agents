@@ -6622,7 +6622,8 @@ class BakeTests(test_adapter.UnwrapTests):
             with self.subTest(occlusion=occlusion), mock.patch.object(source, "stacked", return_value=much):
                 props = bake("a cup", occlusion=occlusion)
                 self.assertEqual((props["layout"], "borrowed_shade" in props), ("kept", False))
-        for off, layout in ((0.0204, "kept"), (0.0206, "new")):
+        # the limit is asked of the share as it was measured, and only the reply shows it rounded
+        for off, layout in ((0.0196, "kept"), (0.02, "kept"), (0.0204, "new"), (0.0206, "new")):
             with self.subTest(off=off), mock.patch.object(source, "borrowed", return_value=(off, 1)):
                 props = bake("a cup")
                 self.assertEqual((props["layout"], props.get("borrowed_shade", 0.02), len(props.get("warnings", []))),
