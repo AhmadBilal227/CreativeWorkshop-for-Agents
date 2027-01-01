@@ -143,6 +143,11 @@ changes stays alone.
 
 - **The model's own layout was replaced**, and why. The maps fit the new layout, so there is nothing to do, unless you
   have pictures outside the file that were made for the old one.
+- **Pixels of the new layout are used by surfaces that lie on each other**, with their number. One of them can show the
+  look of the other there. This is rare: the bake cuts such places apart. But it compares no more than about 30 million
+  pairs of triangles that are close to each other, and cuts no more than a million that lie on each other. Where
+  thousands of long thin triangles meet in a point, or thousands lie on one spot, it can be more. Lay the model out in a
+  3D program and choose `keep`.
 - **A part gets more than 2 times fewer pixels than its own pictures have for it.** A large old picture, or one that
   repeats, loses its fine detail in the maps. All pictures that go into the maps count, the bumps too, and the one that
   loses most is told. Choose the size that the warning names, if it names one. It is an estimate: a wide `--gap` leaves

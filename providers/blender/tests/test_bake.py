@@ -3,6 +3,7 @@
     .cw/envs/blender/bin/python -I providers/blender/tests/test_bake.py
 """
 import base64
+import collections
 import contextlib
 import functools
 import io
@@ -121,6 +122,26 @@ def blender_frames(points, normals, places):
     signs = unwrap._read(mesh.loops, "bitangent_sign", np.float32).reshape(-1, 3)
     bake.bpy.data.meshes.remove(mesh)
     return tangents, signs
+
+
+def laps(flat):
+    """The pairs of these triangles that lie on each other and the area they share: each pair is clipped by itself."""
+    def area(spots):
+        return sum(a[0] * b[1] - a[1] * b[0] for a, b in zip(spots, spots[1:] + spots[:1])) / 2
+    flat, found = [[tuple(spot) for spot in triangle] for triangle in np.asarray(flat, float).tolist()], {}
+    turned = {n: spots if area(spots) > 0 else spots[::-1] for n, spots in enumerate(flat) if area(spots)}
+    for (one, left), (two, other) in itertools.combinations(turned.items(), 2):
+        for a, b in zip(other, other[1:] + other[:1]):          # keep what lies to the left of each side
+            inside = [(b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0]) for x, y in left]
+            kept = []
+            for p, q, now, then in zip(left, left[1:] + left[:1], inside, inside[1:] + inside[:1]):
+                kept += [p] if now >= 0 else []
+                if now * then < 0:
+                    kept.append(tuple(np.add(p, np.subtract(q, p) * now / (now - then)).tolist()))
+            left = kept
+        if area(left) > 0:
+            found[one, two] = area(left)
+    return found
 
 
 def bent_square(seed):
@@ -1856,6 +1877,302 @@ class BakeTests(test_adapter.UnwrapTests):
         part = SimpleNamespace(place=np.eye(4), points=points, corners=np.arange(len(points)).reshape(-1, 3))
         shape = unwrap.Shape([part])
         return shape, *unwrap.lay_out(shape, "medium", *asked)[:2]
+
+    def slit(self, over):
+        """Squares around a hole that rise slowly, as the skin around a slit does. The last ends above the first, by so
+        much. All face up, so seen from above they are one piece, and it lies on itself there."""
+        triangles = []
+        for (left, right), (back, front), heights in (
+                ((0, 1), (0, 1), (0, 0, 0, 0)), ((1, 2), (0, 1), (0, 1, 1, 0)), ((2, 3), (0, 1), (1, 1, 1, 1)),
+                ((2, 3), (1, 2), (2, 2, 1, 1)), ((2, 3), (2, 3), (2, 2, 2, 2)), ((1, 2), (2, 3), (3, 2, 2, 3)),
+                ((0, 1), (2, 3), (3, 3, 3, 3)), ((0, 1), (1 - over, 2), (3, 3, 4, 4))):
+            a, b, c, d = ((x, 0.02 * high, z) for (x, z), high in
+                          zip(((left, front), (right, front), (right, back), (left, back)), heights))
+            triangles += [(a, b, c), (a, c, d)]
+        return triangles
+
+    def test_a_new_layout_cuts_a_fold_too_thin_for_the_grid(self):
+        # A ten-thousandth of the layout: not even a pixel of a map of 8192. On the chess set of Khronos such folds
+        # gave the skin beside a slit the shade of its inside.
+        adapter._load_blender()
+        import unwrap
+        both = np.concatenate((self.slit(0.0003), np.add(self.slit(0.4), (4, 0, 0))))
+        with mock.patch.object(unwrap, "CELLS", 4_000_000):         # as it is outside of these tests
+            shape, _, folded = self.laid_out(both, 8192, 16)
+            _, _, cut = self.laid_out(both, 8192, 16, True)
+        # the grid sees the wide fold only, and for the unwrap that is all
+        self.assertEqual({one // 2 for pair in laps(folded) for one in pair}, {0, 7})
+        self.assertGreater(sum(laps(folded).values()) * 8192 ** 2, 50)
+        self.assertEqual(shape.pieces(folded)[0].max() + 1, 3)
+        self.assertEqual(laps(cut), {})
+        self.assertEqual(shape.pieces(cut)[0].max() + 1, 4)         # a single cut more
+        areas = unwrap._areas(cut) / unwrap._areas(folded)
+        self.assertLess(np.ptp(areas), 1e-3 * areas.mean())
+
+    @shaded
+    def test_a_fold_that_is_cut_keeps_its_shade_and_one_that_is_left_is_told(self):
+        adapter._load_blender()
+        import unwrap
+        path = self.gltf(self.slit(0.4))
+        with mock.patch.object(unwrap, "CELLS", 1):         # a grid that sees nothing
+            result = self.bake(path, layout="new", reach=0.2)
+            with mock.patch.object(unwrap, "MOST_NEAR", 0):
+                left = self.bake(path, layout="new", reach=0.2)["mesh"]["props"]
+            unwrapped = self.unwrap(path)["mesh"]["props"]
+        props, seen, shade = result["mesh"]["props"], self.texels(result), self.maps(result)["occlusion"]
+        self.assertEqual((props["layout"], props["pieces"], props["shared_pixels"]), ("new", 2, 0))
+        self.assertNotIn("warnings", props)
+        model, values = read_glb(result["mesh"]["path"])            # also with the 32 bits of the file
+        part = model["meshes"][0]["primitives"][0]
+        places = values(part["attributes"]["TEXCOORD_0"])[values(part["indices"]).ravel()].reshape(-1, 3, 2)
+        self.assertEqual(laps(np.rint(places * 1e6)), {})
+        x, y, z = seen.point.T
+        both = (abs(x - 0.5) < 0.4) & (abs(z - 0.8) < 0.1)           # one lies above the other here
+        for name, here, low, high in (("above", y > 0.03, 250, 255), ("below", y < 0.03, 0, 150)):
+            rows = shade[seen.row, seen.column][both & here]
+            self.assertGreater(len(rows), 30, name)
+            self.assertTrue(low <= rows.min() and rows.max() <= high, (name, rows.min(), rows.max()))
+        self.assertEqual((left["pieces"], unwrapped["pieces"]), (1, 1))         # the unwrap does not ask for it
+        self.assertGreater(left["shared_pixels"], 100)
+        self.assertEqual(left["warnings"], [
+            f"{left['shared_pixels']} pixels of the new layout are used by surfaces that lie on each other, so one can "
+            "show the look of another; lay the model out in a 3D program and choose the layout keep"])
+        self.assertTrue(adapter._folded({"layout": "new", "shared_pixels": 1}).startswith(
+            "1 pixel of the new layout is used by surfaces"))
+
+    def test_folds_are_cut_without_any_grid(self):
+        # a spiral ramp lies on itself three times over
+        adapter._load_blender()
+        import unwrap
+        with mock.patch.object(unwrap, "CELLS", 1):
+            props = self.bake(self.ramp(), layout="new")["mesh"]["props"]
+        self.assertEqual(props["shared_pixels"], 0)
+        self.assertIn(props["pieces"], range(3, 7))
+        self.assertNotIn("warnings", props)
+
+    def test_every_overlap_of_a_piece_is_found(self):
+        adapter._load_blender()
+        import unwrap
+        random = np.random.default_rng(5)
+        count = 150
+        # from a hundredth of the layout to all of it, needles among them, in three pieces on one place, and one line
+        flat = random.uniform(0, 1, (count, 1, 2)) + (random.uniform(-1, 1, (count, 3, 2))
+                                                      * 10 ** random.uniform(-2, 0, (count, 1, 1)))
+        flat[::5, 2] = flat[::5, 1] + random.uniform(-1e-4, 1e-4, (30, 2))
+        flat[3], flat[4, 2], flat[5, :, 1] = flat[3, 0], flat[4, :2].mean(0), 0.5         # a point and two lines
+        flat[7], flat[8] = flat[6], np.array([(1, 1), (1, 1), (9, 8)]) / 10        # one twice, and a doubled corner
+        flat[9] = np.array([(300, 300), (301, 300), (300, 301)]) / 1000
+        flat[12] = flat[9] + 2e-4
+        label = np.arange(count) % 3
+        label[5], label[6:8] = 3, 0
+        want = {pair: area for pair, area in laps(flat).items() if label[pair[0]] == label[pair[1]]}
+        sure = {pair for pair, area in want.items() if area > 3 * unwrap.TOUCH}         # for they are 3 long at most
+        sure.add((9, 12))           # both are a thousandth wide
+        self.assertGreater(len(sure), 100)
+        for turned in (flat, flat[:, :, ::-1] - 5):
+            for most in (250_000, 7):
+                with mock.patch.object(unwrap, "NEAR_AT_ONCE", most), np.errstate(all="raise"):
+                    found = [tuple(sorted(pair)) for pair in unwrap._overlaps(turned, label).tolist()]
+                self.assertEqual(len(found), len(set(found)))
+                self.assertLessEqual(sure, set(found))
+                self.assertLessEqual(set(found), set(want))
+
+    def test_a_row_does_not_reach_into_the_next(self):
+        # Steps of a ladder, each as wide as the whole piece: one row ends where the next begins, up to a rounding.
+        adapter._load_blender()
+        import unwrap
+        for wide, high, count in itertools.product((0.1, 0.3, 1 / 3, 0.7), (0.01, 0.003), (20, 100, 300)):
+            steps = np.array([[(0, k * high), (wide, k * high), (0, (k + 1) * high)] for k in range(count)])
+            self.assertEqual(unwrap._overlaps(steps, np.zeros(count, int)).tolist(), [], (wide, high, count))
+        lean = np.array([[(0, 0), (0.1, 0), (0, 0.013)]])
+        flat = np.concatenate([lean + (0, 0.01 * k) for k in range(300)])           # each lies on the next, a little
+        found = [tuple(sorted(pair)) for pair in unwrap._overlaps(flat, np.zeros(300, int)).tolist()]
+        self.assertEqual(sorted(found), [(k, k + 1) for k in range(299)])
+
+    def test_surfaces_that_only_touch_stay_one_piece(self):
+        # also where rounding has moved a corner a little
+        adapter._load_blender()
+        import unwrap
+        random, compared, real = np.random.default_rng(5), [], unwrap._reach
+
+        def reach(these, others):
+            compared.append(len(these))
+            return real(these, others)
+        y, x = (grid.ravel()[:, None, None] for grid in np.mgrid[:9, :9])
+        halves = np.array([[(0, 0), (1, 0), (0, 1)], [(1, 1), (0, 1), (1, 0)]])
+        tiles = np.concatenate([np.concatenate((x, y), 2) + half for half in halves]) @ [[0.08, 0.06], [-0.06, 0.08]]
+        for off in (0, 4e-7):
+            moved, label = tiles + random.uniform(-off, off, tiles.shape), np.zeros(len(tiles), int)
+            with mock.patch.object(unwrap, "_reach", reach):
+                self.assertIs(unwrap._unfold(moved, label, np.zeros((0, 2), int)), label)       # so all stays as it was
+        self.assertLess(compared[0], 700)           # of 13041 pairs only those whose boxes meet
+
+    def test_needles_that_meet_in_a_point_are_not_all_compared(self):
+        adapter._load_blender()
+        import unwrap
+        turn = np.linspace(0, 2 * np.pi, 3001)
+        rim = np.c_[np.cos(turn), np.sin(turn)] * 0.1
+        needles = np.stack((0 * rim[1:], rim[:-1], rim[1:]), 1)
+        fold = np.array([[(0, 0), (1, 0), (0, 1)], [(0.2, 0.2), (1, 1), (0, 1)]])
+        flat, label = np.concatenate((needles, needles, fold)), np.repeat([0, 1, 2], [3000, 3000, 2])
+        real, compared = unwrap._reach, []
+
+        def reach(these, others):
+            compared.append(len(these))
+            return real(these, others)
+        with mock.patch.object(unwrap, "_reach", reach):
+            self.assertEqual(unwrap._overlaps(flat, label).tolist(), [[6000, 6001]])
+            one = sum(compared) // 2
+            self.assertGreater(one, 500_000)            # a cap of a few thousand sides is looked at
+            self.assertLess(max(compared), 300_000)     # but not all at once, which takes much memory
+            del compared[:]
+            with mock.patch.object(unwrap, "MOST_NEAR", 4_000_000):         # enough for one of them
+                unwrap._overlaps(flat, label)
+            self.assertLess(sum(compared), 1.1 * one)
+            del compared[:]
+            with mock.patch.object(unwrap, "MOST_NEAR", 100_000):
+                self.assertEqual(unwrap._overlaps(flat, label).tolist(), [[6000, 6001]])
+            self.assertEqual(compared, [1, 1])
+
+    def test_a_dense_piece_is_compared_within_the_limit(self):
+        # 20,000 small triangles and two that lie on each other: most of them never meet
+        adapter._load_blender()
+        import unwrap
+        y, x = (grid.ravel()[:, None, None] for grid in np.mgrid[:100, :100])
+        halves = np.array([[(0, 0), (1, 0), (0, 1)], [(1, 1), (0, 1), (1, 0)]])
+        tiles = np.concatenate([np.concatenate((x, y), 2) + half for half in halves]) / 100
+        flat = np.concatenate((tiles, tiles[:1] + (1.5, 0), tiles[:1] + (1.505, 0)))
+        with mock.patch.object(unwrap, "MOST_NEAR", 15 * len(flat)):
+            self.assertEqual(unwrap._overlaps(flat, np.zeros(len(flat), int)).tolist(), [[20000, 20001]])
+
+    def test_the_longest_border_decides_what_goes_back(self):
+        # the long one and the thin one lie on each other, and each is held by one side: one as long as it, one short
+        adapter._load_blender()
+        import unwrap
+        flat = np.array([[(0, 0), (4, 0), (4, -4)], [(-1, 0.3), (-1, 0.8), (-3, 0)],
+                         [(0, 0), (4, 0), (4, 1)], [(-1, 0.3), (-1, 0.8), (6, 0.3)]]) / 10
+        pairs = np.array([(0, 1), (0, 2), (1, 3)])          # the first two hang together
+        for turn in range(3):
+            for way in (1, -1):
+                rolled = np.roll(flat, turn, 1)
+                self.assertEqual(unwrap._unfold(rolled, np.zeros(4, int), pairs[:, ::way]).tolist(), [0, 0, 0, 1])
+                self.assertEqual(unwrap._unfold(rolled[::-1], np.zeros(4, int), 3 - pairs[:, ::way]).tolist(),
+                                 [0, 1, 1, 1])
+        # also where the one beside it is so thin that all its corners lie on the side between them
+        flat[:2] = np.array([[(0, 0), (4, 0), (4, -1e-5)], [(-1, 0.3), (-1, 0.8), (-30, 0)]]) / 10
+        for turn in range(3):
+            label = unwrap._unfold(np.roll(flat, turn, 1), np.zeros(4, int), pairs)
+            self.assertEqual(label.tolist(), [0, 0, 0, 1], turn)
+        # a border is as long as all of its sides: two of 3 hold the second triangle, and one of 4 the last
+        flat = np.array([[(0, 0), (3, 0), (0, -3)], [(0, 0), (3, 0), (0, 3)], [(0, 0), (0, 3), (-3, 0)],
+                         [(5, -1), (5, 3), (8, 0)], [(5, -1), (5, 3), (1, 1)]]) / 10
+        pairs = np.array([(0, 2), (2, 3), (0, 1), (1, 2), (3, 4)])
+        self.assertEqual(unwrap._unfold(flat, np.zeros(5, int), pairs).tolist(), [0, 0, 0, 0, 1])
+
+    def test_the_last_digits_do_not_decide_what_is_cut(self):
+        # two that are equal up to a rounding lie on each other: the first one stays, on every system
+        adapter._load_blender()
+        import unwrap
+        large, small = np.array([[(0, 0), (1, 0), (0, 1)], [(0, 0), (1, 0), (0, -0.5)]])
+        for flat, want in (((large, large * (1 + 1e-12), small), [0, 1, 0]),
+                           ((large, small, small * (1 + 1e-12)), [0, 0, 1])):
+            pairs = np.array([(2, 0), (2, 1), (1, 0)])[[0, 1] if want[1] else [0, 2]]
+            self.assertEqual(unwrap._unfold(np.array(flat), np.zeros(3, int), pairs).tolist(), want)
+
+    def test_a_strip_under_a_sheet_is_cut_and_not_the_sheet(self):
+        # A hole in the sheet would hold the strip, with no gap between them. The sides of the strip are longer, but the
+        # hole has more of them. It does not matter which of the two has more triangles.
+        adapter._load_blender()
+        import unwrap
+
+        def squares(wide, high, side):
+            y, x = (grid.ravel()[:, None, None] for grid in np.mgrid[:high, :wide])
+            halves = np.array([[(0, 0), (1, 0), (1, 1)], [(0, 0), (1, 1), (0, 1)]])
+            return (np.stack([np.concatenate((x, y), 2) + half for half in halves], 1) * side).reshape(-1, 3, 2)
+        sheet, strip = squares(16, 8, 0.5), squares(7, 1, 1.0) + (4.3, 1.6)
+        fine = squares(112, 16, 1 / 16) + (4.3, 1.6)
+        for first, second in ((sheet, strip), (strip, sheet), (sheet, fine), (fine, sheet)):
+            flat = np.concatenate((first, second)) / 12
+            spots, corners = np.unique(flat.reshape(-1, 2).round(6), axis=0, return_inverse=True)
+            pairs = unwrap.Shape.pieces(SimpleNamespace(corners=corners.reshape(-1, 3)), flat)[1]
+            over = (np.arange(len(flat)) < len(first)) == (first is sheet)
+            # far away from there, the end of the strip and a corner of the sheet hang together
+            ends = [np.flatnonzero(over)[0], np.flatnonzero(~over)[-1]]
+            label = unwrap._unfold(flat, np.zeros(len(flat), int), np.concatenate((pairs, [ends])))
+            self.assertEqual(label.max(), 1)
+            self.assertEqual(len(set(label[over])), 1)
+            under = flat[~over].min(1)[:, 0] * 12 < 8           # where the sheet ends
+            np.testing.assert_array_equal(label[~over] != label[over][0], under)
+
+    def test_a_sliver_across_a_sheet_does_not_shred_it(self):
+        # one needle over 400 triangles, and a triangle beside the sheet that is folded back over their common side
+        adapter._load_blender()
+        import unwrap
+        y, x = (grid.ravel()[:, None, None] for grid in np.mgrid[:20, :20])
+        halves = np.array([[(0, 0), (1, 0), (1, 1)], [(0, 0), (1, 1), (0, 1)]])
+        sheet = np.concatenate([np.concatenate((x, y), 2) + half for half in halves]) / 20
+        for odd in ([(0.01, 0.02), (0.99, 0.97), (0.99, 0.98)], [(0.05, 0), (0, 0), (0.05, 0.03)]):
+            flat = np.concatenate((sheet, [odd]))
+            spots, corners = np.unique(flat.reshape(-1, 2).round(6), axis=0, return_inverse=True)
+            pairs = unwrap.Shape.pieces(SimpleNamespace(corners=corners.reshape(-1, 3)), flat)[1]
+            label = unwrap._unfold(flat, np.zeros(len(flat), int), np.concatenate((pairs, [(0, len(sheet))])))
+            self.assertEqual(label.tolist(), [0] * len(sheet) + [1])
+
+    def test_a_deep_stack_is_cut_only_so_far(self):
+        # 300 tiny triangles on one place make 44,850 pairs
+        adapter._load_blender()
+        import unwrap
+        flat = np.tile(np.array([[(0, 0), (1e-4, 0), (0, 1e-4)]]), (300, 1, 1))
+        pairs, label = np.c_[:299, 1:300], np.zeros(300, int)
+        self.assertEqual(len(np.unique(unwrap._unfold(flat, label, pairs))), 300)
+        some = mock.patch.object(unwrap, "MOST_OVER", 1000)
+        with some, mock.patch.object(unwrap, "_sheets", wraps=unwrap._sheets) as cut:
+            self.assertGreater(len(np.unique(unwrap._unfold(flat, label, pairs))), 1)
+        self.assertEqual(len(cut.call_args.args[1]), 1000)
+
+    def test_what_lies_on_a_part_is_gone_through_only_once(self):
+        # A needle over 400 triangles, and beside each of the 400 below them. It is turned down, and asked for again by
+        # every one of those.
+        adapter._load_blender()
+        import unwrap
+        count, looked, real = 400, [], collections.defaultdict
+
+        class Looked(set):
+            def __iter__(self):
+                looked.append(len(self))
+                return super().__iter__()
+        needle = np.array([[(0, 0.5), (count, 0.5), (count, 0.502)]])
+        shapes = [[(0, 0), (0.8, 0), (0, 1)], [(0, 0), (0.8, 0), (0, -1)], [(0.1, -0.1), (0.4, -0.1), (0.1, -0.5)]]
+        every = np.arange(count)
+        above, below, small = (np.array([shape]) + np.c_[every, 0 * every][:, None] for shape in shapes)
+        above[0, 2, 1] = 2          # the largest, so it comes first
+        flat = np.concatenate((above, below, small, needle)) / count
+        pairs = np.concatenate((np.c_[every, every + count], np.c_[every[1:], every[:-1]] + count,
+                                np.c_[every + count, 0 * every + 3 * count]))
+        with mock.patch.object(unwrap.collections, "defaultdict", lambda kind: real(Looked if kind is set else kind)):
+            label = unwrap._unfold(flat, np.zeros(len(flat), int), pairs)
+        self.assertEqual(label[:2 * count].tolist(), [0] * 2 * count)
+        self.assertEqual(label.max(), count + 1)            # the needle, and the small ones that hang on nothing
+        self.assertLessEqual(sum(looked), 4 * count)
+
+    def test_the_sheets_of_a_fold_are_told_apart(self):
+        adapter._load_blender()
+        import unwrap
+        # a row in which each lies on the next, three that all lie on each other, and two that lie on nothing
+        pairs = np.array([(0, 1), (3, 2), (1, 2), (6, 5), (7, 6), (5, 7)])
+        one, two, again, last, none, *three, other = unwrap._sheets(9, pairs).tolist()
+        self.assertEqual((one, two, none, other), (again, last, 0, 0))
+        self.assertEqual(len({one, two, none, *three}), 6)
+
+    def test_a_cut_runs_along_the_shortest_sides(self):
+        # Ten times as wide as deep: the first square is held by a short side, and the last one by a long one.
+        adapter._load_blender()
+        import unwrap
+        with mock.patch.object(unwrap, "CELLS", 1):
+            shape, _, flat = self.laid_out(np.multiply(self.slit(0.1), (10, 1, 1)), 128, 2, True)
+        label = shape.pieces(flat)[0]
+        self.assertEqual(np.flatnonzero(label == label[0]).tolist(), [0, 1])
+        self.assertEqual(label.max(), 1)
 
     def test_pieces_are_packed_fuller_than_in_rows(self):
         size, gap = 128, 2

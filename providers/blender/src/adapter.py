@@ -251,7 +251,7 @@ def bake_model(path, settings, out_dir):
                 three.clear()
         tiny, share = bake.tiny(model, shape, drawn, flat, size)
         notes = [_replaced(model, settings, props, borrowed), _mixed(model, drawn, spots, settings, stays),
-                 averaged, _blurred(bake.detail(model, drawn, spots, pictures, stays), size),
+                 averaged, _blurred(bake.detail(model, drawn, spots, pictures, stays), size), _folded(props),
                  _too_small(tiny, share, size), unshaded, *_exceptions(model, settings, props, stays)]
         notes = [note for note in notes if note]        # the other values of the reply are not printed
         staged = {name: os.path.join(work, name) for name in ("model.glb", "maps.zip")}
@@ -304,7 +304,7 @@ def _new_layout(model, shape, settings, reason):
     import bake
     import unwrap
     size = settings["size"]
-    copy, flat, pieces, gap = unwrap.lay_out(shape, "medium", size, settings["gap"])
+    copy, flat, pieces, gap = unwrap.lay_out(shape, "medium", size, settings["gap"], True)      # thin folds are cut too
     if flat is None:
         bpy.data.meshes.remove(copy.data)
         raise Stop("model.too-many-pieces", "this model falls into too many pieces for maps of this size",
@@ -352,6 +352,16 @@ def _replaced(model, settings, props, share):
         return None
     return (f"the model's own layout was replaced: {props['reason']}"
             + ("" if share is None else "; the layout keep or the occlusion keep keeps more detail"))
+
+
+def _folded(props):
+    """What to say when surfaces share pixels in a new layout all the same, or None."""
+    import bake
+    if props["layout"] != "new" or not props["shared_pixels"]:
+        return None
+    return (bake._count(props["shared_pixels"], "pixel of the new layout is", "pixels of the new layout are")
+            + " used by surfaces that lie on each other, so one can show the look of another; lay the model out in a 3D"
+            " program and choose the layout keep")
 
 
 def _mixed(model, drawn, spots, settings, stays=({}, {})):

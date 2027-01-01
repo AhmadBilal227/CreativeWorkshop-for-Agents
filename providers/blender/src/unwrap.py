@@ -1,5 +1,7 @@
 """Lay the surface of a 3D model out flat, so that one picture can cover all of it."""
+import collections
 import functools
+import heapq
 import math
 import os
 import tempfile
@@ -13,6 +15,14 @@ from glb import Unreadable
 LAYOUT = "Layout"           # the name of the new texture coordinates
 ANGLES = {"few": 80, "medium": 66, "many": 45}       # how far a surface may bend, in degrees, before it is cut
 CELLS = 4_000_000           # of the grid on which pieces that lie on themselves are found
+# Surfaces that lie on each other by no more than this only touch: pieces tells places apart to half of it. The whole
+# layout is about 1 wide, so it is a sixtieth of a pixel in a map of 8192.
+TOUCH = 2e-6
+# Pairs of triangles that are compared for that, in all pieces together. A pair counts once for each row in which it
+# meets. Usual are 4 to 9 for each triangle. Where there are more in all, the pieces with the most stay as they are.
+MOST_NEAR = 30_000_000
+NEAR_AT_ONCE = 250_000      # About so many at a time: all would take gigabytes. What one triangle meets is not split.
+MOST_OVER = 1_000_000       # pairs that lie on each other and are cut, 4 seconds: a stack of 1,400 has as many
 MOST_OUTLINES = 256         # pieces that are packed by their outline: the more there are, the less that wins
 
 
@@ -87,11 +97,16 @@ class Shape:
         return _groups(len(self.corners), pairs), pairs
 
 
-def lay_out(shape, pieces, size, gap):
-    """Cut the model and pack its pieces. Returns the working copy, the places or None, the number of pieces and the gap kept."""
+def lay_out(shape, pieces, size, gap, thin=False):
+    """Cut the model and pack its pieces. Returns the working copy, the places or None, the number of pieces and the gap
+    kept.
+
+    thin also cuts where surfaces lie on each other by less than _unstack sees. In a bake that can be a dark spot."""
     thing, flat = shape.project(ANGLES[pieces])
     label, pairs = shape.pieces(flat)
     label = _unstack(flat, label, pairs)
+    if thin:
+        label = _unfold(flat, label, pairs)
     flat, gap = _pack(flat, label, size, gap)
     if flat is not None:
         _write(thing.data.uv_layers[LAYOUT].uv, "vector", flat)
@@ -165,6 +180,125 @@ def _unstack(flat, label, pairs):
                         waiting.append(other)
             following += 1
     return np.unique(label, return_inverse=True)[1].ravel()
+
+
+def _unfold(flat, label, pairs):
+    """Cut what still lies on itself, however narrow: a thin fold slips between the points of the grid of _unstack.
+
+    What lies on something is taken out. Then the largest part takes in what is beside it, over the longest border
+    first, unless that would lie on something there, and so on with what is left. So the cut is short: it runs across
+    the strip that goes under the rest. To cut the rest around the strip would leave a hole with the strip in it, and
+    without any gap between them the shade of one would run into the other."""
+    over = _overlaps(flat, label)[:MOST_OVER]
+    if not len(over):
+        return label
+    pairs = pairs[label[pairs[:, 0]] == label[pairs[:, 1]]]         # what _unstack has cut stays so
+    sheet = _sheets(len(flat), over)
+    inner = sheet[pairs[:, 0]] == sheet[pairs[:, 1]]
+    part, pairs = _groups(len(flat), pairs[inner]), pairs[~inner]
+    one, two = flat[pairs[:, 0]], flat[pairs[:, 1]]
+    # the corner that is farthest from those of the other triangle lies across from the side between them
+    alone = abs(one[:, :, None] - two[:, None]).max(3).min(2).argmax(1)
+    sides = one[np.arange(len(one)), alone - 1] - one[np.arange(len(one)), alone - 2]
+    borders, own = np.unique(np.sort(part[pairs], 1), axis=0, return_inverse=True)
+    beside, apart = collections.defaultdict(list), collections.defaultdict(set)
+    # lengths and areas are rounded, so that equal ones keep their order on every system
+    for (one, two), long in zip(borders.tolist(), np.bincount(own.ravel(), np.hypot(*sides.T)).round(9).tolist()):
+        beside[one].append((-long, two))
+        beside[two].append((-long, one))
+    for one, two in part[over].tolist():
+        apart[one].add(two)
+        apart[two].add(one)
+    areas = np.bincount(part, _areas(flat)).round(9)
+    within, barred = [-1] * len(areas), [-1] * len(areas)       # for each part: what took it in, and what it lies on
+    for start in np.argsort(-areas, kind="stable").tolist():
+        waiting = [(0, start)]
+        while waiting:
+            _, one = heapq.heappop(waiting)
+            if within[one] < 0 and barred[one] != start:
+                within[one] = start
+                for other in apart[one]:
+                    barred[other] = start
+                for border in beside[one]:
+                    heapq.heappush(waiting, border)
+    return np.unique(within, return_inverse=True)[1][part]
+
+
+def _sheets(count, over):
+    """Sort the triangles that lie on each other into an upper and a lower sheet, or into more where they lie deeper.
+
+    Returns a number for each triangle: 0 for those that lie on nothing, and one of its own for each sheet of a fold."""
+    apart, level = collections.defaultdict(list), {}
+    for one, two in over.tolist():
+        apart[one].append(two)
+        apart[two].append(one)
+    sheet, following = np.zeros(count, np.int64), 1
+    for first in apart:
+        if first in level:
+            continue
+        level[first], fold = 0, [first]
+        for one in fold:            # it grows while it is gone through
+            for two in apart[one]:
+                if two not in level:
+                    taken = {level[other] for other in apart[two] if other in level}
+                    level[two] = min(set(range(len(taken) + 1)) - taken)
+                    fold.append(two)
+        sheet[fold] = [following + level[one] for one in fold]
+        following = sheet[fold].max() + 1
+    return sheet
+
+
+def _overlaps(flat, label):
+    """The pairs of triangles of one piece that lie on each other, each side reckoned and not looked at on a grid.
+
+    Each piece is cut into rows as high as its triangles are on average, so most lie in one or two. Only triangles that
+    meet in a row are compared. Where that is too much, as when thousands of needles meet in a point, the pieces with
+    the most pairs are left out."""
+    low, high, foot = flat.min(1), flat.max(1), _boxes(flat, label)[0][label, 1]        # of the whole piece
+    step = np.bincount(label, high[:, 1] - low[:, 1]) / np.bincount(label)
+    first, last = (((rows[:, 1] - foot) / np.maximum(step, TOUCH)[label]).astype(np.int64) for rows in (low, high))
+    rows = np.zeros(len(step), np.int64)
+    np.maximum.at(rows, label, last + 1)
+    number, row = _repeat(np.arange(len(flat)), last - first + 1)
+    first += (np.cumsum(rows) - rows)[label]            # the rows of all pieces lie one above the other
+    row += first[number]
+    # One long line of all rows, with room between them. A triangle meets those that begin on it before it ends.
+    wide = 2 * np.ptp(flat[:, :, 0])
+    begin = row * wide + low[number, 0]
+    order = np.argsort(begin, kind="stable")
+    begin, number, row = begin[order], number[order], row[order]
+    met = np.searchsorted(begin, row * wide + high[number, 0]) - np.arange(len(begin)) - 1
+    met = np.maximum(met, 0)            # below 0 where a triangle has no width
+    many = np.bincount(label[number], met)
+    order = np.argsort(many, kind="stable")
+    good = np.zeros(len(many), bool)
+    good[order] = np.cumsum(many[order]) <= MOST_NEAR
+    met[~good[label[number]]] = 0
+    cuts = np.searchsorted(np.cumsum(met), np.arange(NEAR_AT_ONCE, met.sum(), NEAR_AT_ONCE))
+    found = []
+    for start, end in zip([0, *cuts], [*cuts, len(met)]):
+        place, step = _repeat(np.arange(start, end), met[start:end])
+        one, two = number[place], number[place + step + 1]
+        near = (np.minimum(high[one], high[two]) - np.maximum(low[one], low[two]) > TOUCH).all(1)
+        near &= row[place] == np.maximum(first[one], first[two])        # once, and not in each row where they meet
+        one, two = one[near], two[near]
+        for _ in range(2):          # across the sides of the one, then across those of the other
+            deep = _reach(flat[one], flat[two]) > TOUCH
+            one, two = two[deep], one[deep]
+        found.append(np.c_[one, two])
+    return np.concatenate(found)
+
+
+def _reach(these, others):
+    """How wide each pair overlaps, across the side of the first triangle where it is least. Below 0 it does not."""
+    least = np.full(len(these), np.inf)
+    for k in range(3):
+        start, side = these[:, k], these[:, k - 1] - these[:, k]
+        across = np.c_[-side[:, 1], side[:, 0]] / np.maximum(np.hypot(*side.T), 1e-300)[:, None]
+        own, other = (np.einsum("ijk,ik->ij", spots - start[:, None], across) for spots in (these, others))
+        wide = np.minimum(own.max(1), other.max(1)) - np.maximum(own.min(1), other.min(1))
+        np.minimum(least, wide, out=least)
+    return least
 
 
 def _boxes(flat, label):
