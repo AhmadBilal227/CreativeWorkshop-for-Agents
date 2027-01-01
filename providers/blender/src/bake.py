@@ -29,7 +29,13 @@ Look = collections.namedtuple("Look", "move rays")
 THIN = 1e-6         # of the model's size: the step on which Shape joins points into one
 SLIVER = 0.1        # of its longest side: a triangle that rounding made out of a line is lower
 INSET = 0.01        # of a pixel: a middle that lies closer to a side may be left out by Blender, so it does not count
-MOST_LAYERS = 16    # times that a layout kept on request may cover the picture
+# Four points around a place, a quarter turn apart. They are uneven on purpose: a point on a side belongs to no
+# triangle, and where a surface is cut into even cells, whole rows of evenly placed points lie on sides.
+AROUND = np.array([(1, 0.8811), (-0.8811, 1), (-1, -0.8811), (0.8811, -1)])
+# How far beside the place they lie, in pixels: to tell what is shared, and what a pass meets. Surfaces that overlap by
+# up to half a pixel share nothing, since layouts often touch or are rounded.
+BESIDE, NEAR = 0.2573, 0.0313
+MOST_LAYERS = 16    # times that a kept layout may cover the picture
 SAME = 1e-5         # of the model's size: rounding may put surfaces of the very same place this far apart
 MOST_PICTURE = 8192 * 8192      # pixels of a picture in the model: memory follows their number, not the longer side
 # The kinds of picture that are opened, besides PNG, which _measure reads itself. Pillow tells the size of these without
@@ -61,87 +67,125 @@ def _draw_in(spots, inset):
     return middle[:, None] + (spots - middle[:, None]) * share[:, None, None]
 
 
-def own_layout(model, shape, size, keep=False):
+def around(flat, size, far):
+    """For each pixel the least number of triangles that lie over the four points around its middle, rows from the top.
+
+    far is the distance of the points, in pixels."""
+    return functools.reduce(np.minimum, (covers(flat + far * way / size, size) for way in AROUND))
+
+
+def meets(flat, size, looks):
+    """Whether any of these passes finds a surface to draw."""
+    return any(around(flat + np.divide(look.move, size), size, NEAR).any() for look in looks)
+
+
+def own_layout(model, shape, size, keep=False, side=4):
     """The file's own places for the corners, from the bottom left, and how many pixels more than one surface uses.
 
-    None and the reason when the layout is not clean. That has no tolerance: a small share of a model can be its eye or
-    its lettering. With keep, only a layout that nothing can be drawn on is turned down."""
+    None and the reason when the layout does not serve: where surfaces that look different share a pixel, one has no
+    room, or none is met by the passes, side in each direction. That has no tolerance: a small share of a model can be
+    its eye or its lettering. With keep, only a layout that nothing can be drawn on is turned down."""
     places = [model.spots(part, {}) for part in model.parts]
     if any(spots is None for spots in places):
         return None, "a part of this model has no layout to keep" if keep else "a part has no layout"
     flat = np.concatenate([spots[part.corners] for spots, part in zip(places, model.parts)])[shape.whole]
     outside = int((~((flat >= 0) & (flat <= 1)).all(2)).sum())          # a corner that is not a number is outside too
     if outside:
+        kinds = [model.json["accessors"][part.primitive["attributes"]["TEXCOORD_0"]] for part in model.parts]
+        # those that are meant as shares of 1 cannot be above it
+        if any(glb.KINDS[kind["componentType"]] != "<f4" and spots.max() > 1 for spots, kind in zip(places, kinds)):
+            return None, ("the places in the layout are packed as whole numbers, which only the transform of each "
+                          "picture unpacks")
         why = _count(outside, "corner lies", "corners lie") + " outside the picture"
         return None, why + ", where nothing can be drawn" * keep
-    if not keep and any(_elsewhere(model, part) for part in model.parts):
-        return None, "a picture is turned, moved or scaled, or uses another layout"
     flat = flat * (1, -1) + (0, 1)          # glTF counts from the top
     # Counting looks at each pixel of each triangle, which takes hours when every wall of a large model uses the whole
-    # picture. The areas say beforehand how much that is, so the pixels are bounded here: by one picture, or by
-    # MOST_LAYERS with keep. At 4096 pixels, 16 layers take 2.5 seconds as 32 triangles and 4.2 as a million. A triangle
-    # that is a line in space takes part, since its place in the layout is looked at like any other.
+    # picture. The areas say beforehand how much that is, so the pixels are bounded here. At 4096 pixels, 16 layers take
+    # 2.5 seconds as 32 triangles and 4.2 as a million. A triangle that is a line in space takes part, since its place
+    # in the layout is looked at like any other.
     # unwrap._cover also pays for each row of pixels that a triangle crosses, about 12 million a second. There are at
     # most as many as triangles times the size, and a new layout can have the same, since long thin surfaces are the
     # model's own shape. So no layout is turned down for them: 100,000 upright strips take 33.5 seconds at 4096 pixels.
-    # All these are for one count. A bake makes three to eight: the fewest with keep, the most when auto counts the old
-    # layout, makes a new one and then looks whether keep would have served.
-    layers = unwrap._areas(flat).sum()
-    if keep and layers > MOST_LAYERS:
+    # All these are for one count. A bake makes 14 to 27, most of them for the four points of around, and 16 more where
+    # crossed looks for borders.
+    if unwrap._areas(flat).sum() > MOST_LAYERS:
         return None, f"the surfaces of the layout add up to more than {MOST_LAYERS} times the picture"
-    if not keep and layers > 1.001:         # a layout that fills the picture can be a hair larger by rounding
-        return None, "the surfaces of the layout cover more than the picture, so some lie on each other"
-    if not keep:        # after the areas: where whole parts lie on each other, room for a few surfaces mends nothing
+    if not keep:
         bare = int((_has_surface(model, shape) & (unwrap._areas(flat * size) <= 1e-9)).sum())   # the limit of _cover
         if bare:
             return None, _count(bare, "surface has", "surfaces have") + " no room in the layout"
+        drawn, spots = without_lines(model, shape, flat)
+        if not meets(spots, size, picture_looks(side)):
+            return None, "the layout is smaller than a pixel at this size"
     shared = shared_pixels(flat, size)
-    if keep:
-        return flat, shared
-    if shared:
-        return None, _count(shared, "pixel is", "pixels are") + " used by more than one surface"
-    # As in the bake, which has to find a pixel as well: drawn in, and without the lines.
-    if not covers(flat[_is_drawn(model, shape)], size, INSET).any():
-        return None, "the layout is smaller than a pixel at this size"
+    if shared and not keep:
+        mixed = mixed_pixels(model, drawn, spots, size)
+        if mixed:
+            return None, _count(mixed, "pixel is", "pixels are") + " used by surfaces that look different there"
     return flat, shared
 
 
+def _shared(flat, size):
+    """Which pixels more than one surface uses. Two that only touch in a pixel do not share it."""
+    return around(flat, size, BESIDE) > 1
+
+
 def shared_pixels(flat, size):
-    """How many pixels have their middle on more than one triangle."""
-    return int((covers(flat, size) > 1).sum())
+    """How many pixels more than one surface uses."""
+    return int(_shared(flat, size).sum())
 
 
-def can_be_kept(model, shape, size):
-    """Whether a layout that is not clean would still serve with keep.
+def _seen(model):
+    """What the maps read at the corners of all triangles of the file: twelve numbers for each corner.
 
-    Surfaces that share a pixel then show the same, so they need the same material, no colours of their own at the
-    corners and no picture on another layout. And nothing that is seen may be left without a pixel."""
-    if len(set(_looks(model))) > 1 or any("COLOR_0" in part.primitive["attributes"] or any(map(glb._layer, infos))
-                                          for part in model.parts for infos in [_pictures(model, part)]):
-        return False
-    flat, _ = own_layout(model, shape, size, keep=True)
-    return flat is not None and tiny(model, shape, without_lines(model, shape, flat)[0], flat, size)[1] < SLIGHT
+    The four of the tint, and the place in the pictures of colour, shine, shade and glass. What a part does not read is
+    the same everywhere, since it makes no difference in the maps."""
+    found = []
+    for part in model.parts:
+        matter, (_, _, tint) = model.matter(part), model.colour(part)
+        holder, picture, _ = glb._slot(model._material(part.primitive))
+        if not model.see_through(part.primitive):
+            tint = np.c_[tint[:, :3], np.ones(len(tint))]
+        places = [np.zeros((len(part.own), 2)) if _way(model, part, info) is None else model.spots(part, info)
+                  for info in (holder.get(picture), matter.shine, matter.shade, matter.glass)]
+        found.append(np.concatenate((tint, *places), 1)[part.corners])
+    return np.concatenate(found)
 
 
 def mixed_pixels(model, drawn, flat, size):
-    """How many pixels have their middle on triangles that would be drawn differently there, by their materials.
-
-    Lines are not in flat and do not count."""
-    looks = np.repeat(np.array(_drawn_looks(model), np.int32), [len(part.corners) for part in model.parts])[drawn]
-    if len(np.unique(looks)) < 2:
+    """How many pixels lie under triangles that look different there. Lines are not in flat and do not count."""
+    shared = np.flatnonzero(_shared(flat, size)[::-1])      # rows from the bottom, as _cover counts them
+    if not len(shared):
         return 0
-    low, high = np.full((size, size), len(model.parts), np.int32), np.full((size, size), -1, np.int32)
-    for number, x, y in unwrap._cover(flat * size - 0.5):
-        np.minimum.at(low, (y, x), looks[number])
-        np.maximum.at(high, (y, x), looks[number])
-    return int((high > low).sum())
-
-
-def _looks(model):
-    """A number for the material of each part. Materials that differ only in their name have the same."""
-    numbers = {}
-    return [numbers.setdefault(json.dumps({key: value for key, value in model._material(part.primitive).items()
-                                           if key != "name"}, sort_keys=True), len(numbers)) for part in model.parts]
+    looks = np.repeat(_drawn_looks(model), [len(part.corners) for part in model.parts])[drawn]
+    seen = np.dstack((np.repeat(looks[:, None], 3, 1), _seen(model)[drawn]))
+    seen /= [0.5] + [1 / 512] * 4 + [1e-4] * 8      # the look, the tint and the places: more than 1 apart is different
+    # Of these 13 numbers mostly two are left: what is the same everywhere or equal to another says nothing new.
+    rows = []
+    for row in np.moveaxis(seen, 2, 0):
+        if np.ptp(row) > 0 and not any(np.array_equal(row, other) for other in rows):
+            rows.append(row)
+    where = np.full(size * size, -1, np.int32)
+    where[shared] = np.arange(len(shared))
+    low = np.full((len(rows), len(shared)), np.inf, np.float32)
+    high = -low
+    spots = flat * size + BESIDE * AROUND[0] - 0.5      # one of the points around the middle, for all surfaces the same
+    a, b, c = spots.transpose(1, 0, 2)
+    for batch in unwrap._cover(spots):
+        for start in range(0, len(batch[0]), 1_000_000):        # one triangle alone can hold millions of pixels
+            number, x, y = (values[start:start + 1_000_000] for values in batch)
+            pixel = where[y * size + x]
+            number, x, y, pixel = (values[pixel >= 0] for values in (number, x, y, pixel))
+            # how near the point is to each corner, as shares of 1
+            one, two, way = b[number] - a[number], c[number] - a[number], np.c_[x, y] - a[number]
+            room = one[:, 0] * two[:, 1] - one[:, 1] * two[:, 0]
+            second = (way[:, 0] * two[:, 1] - way[:, 1] * two[:, 0]) / room
+            third = (one[:, 0] * way[:, 1] - one[:, 1] * way[:, 0]) / room
+            for row, least, most in zip(rows, low, high):
+                values = row[number, 0] * (1 - second - third) + row[number, 1] * second + row[number, 2] * third
+                np.minimum.at(least, pixel, values.astype(np.float32))
+                np.maximum.at(most, pixel, values.astype(np.float32))
+    return int((high - low > 1).any(0).sum())
 
 
 def _drawn_looks(model):
@@ -167,16 +211,15 @@ def _drawn_looks(model):
 
 
 def _way(model, part, info):
-    """Which picture info names and how it is read, or None when the part has no layout for it: then it is not read."""
+    """Which picture info names and how it goes on past its edges, or None when the part has no layout for it: then it
+    is not read. Where the part lies in it is up to _seen."""
     if not info or info.get("index") is None or f"TEXCOORD_{glb._layer(info)}" not in part.primitive["attributes"]:
         return None
-    turn = info.get("extensions", {}).get("KHR_texture_transform", {})
     texture = model.json["textures"][info["index"]]
     source, number = glb._source(texture), texture.get("sampler")
     files = [image.get("uri", image.get("bufferView")) for image in model.json.get("images", [])]
     sampler = {} if number is None else model.json["samplers"][number]
-    return [None if source is None else files.index(files[source]), glb._layer(info), turn.get("offset", [0, 0]),
-            turn.get("rotation", 0), turn.get("scale", [1, 1]), sampler.get("wrapS", 10497),
+    return [None if source is None else files.index(files[source]), sampler.get("wrapS", 10497),
             sampler.get("wrapT", 10497), sampler.get("magFilter") == 9728]
 
 
@@ -189,7 +232,7 @@ def detail(model, drawn, flat, pictures):
     areas[drawn] = unwrap._areas(flat)
     ends, found = np.cumsum([len(part.corners) for part in model.parts])[:-1], []
     for part, own, room in zip(model.parts, np.split(drawn, ends), np.split(areas, ends)):
-        info = _pictures(model, part, colour=True)
+        info = _pictures(model, part)
         spots = model.spots(part, info[0]) if info else None
         size, ways = (None, None) if spots is None else pictures[info[0]["index"]]
         if size:            # a null in place of a number names no picture
@@ -270,17 +313,11 @@ def _count(number, one, many):
     return f"{number} {one if number == 1 else many}"
 
 
-def _elsewhere(model, part):
-    """Whether a picture that goes into the maps lies on this part in another way than its first layout says."""
-    return any(glb._layer(info) or "KHR_texture_transform" in info.get("extensions", {})
-               for info in _pictures(model, part))
-
-
-def _pictures(model, part, colour=False):
-    """What the material says about the pictures that go into the maps, or only about that of the colour."""
+def _pictures(model, part, way="colour"):
+    """What the material says about the pictures that this way out reads."""
     holder, picture, _ = glb._slot(model._material(part.primitive))
     matter = model.matter(part)
-    return [info for info in (holder.get(picture), *(() if colour else (matter.shine, matter.shade))) if info]
+    return [info for info in ((matter.shine, matter.shade) if way == "values" else (holder.get(picture),)) if info]
 
 
 def tiny(model, shape, drawn, flat, size):
@@ -290,8 +327,10 @@ def tiny(model, shape, drawn, flat, size):
     real = drawn[shape.whole]
     label, flat = shape.pieces(flat)[0][real], flat[real]
     seen = np.zeros(label.max() + 1, bool)
-    for number, _, _ in unwrap._cover(_draw_in(flat * size, INSET) - 0.5):
-        seen[label[number]] = True
+    # the second place is that of meets, for a surface in even cells, where all middles lie on a side
+    for spots in (_draw_in(flat * size, INSET), flat * size + NEAR * AROUND[0]):
+        for number, _, _ in unwrap._cover(spots - 0.5):
+            seen[label[number]] = True
     points, across = standing(model, shape)
     height, longest = _heights(points[real] / across)
     areas, missed = height * longest, ~seen[label]
@@ -841,6 +880,42 @@ def _target(material, picture):
     nodes.active = node
 
 
+def passes(model, pictures, size, way, most):
+    """How many passes in each direction this way out needs on the model's own layout: 1, 2 or 4, but not above most.
+
+    Where every picture is 1, 2 or 4 times as wide and as high as the maps and lies on that layout as it is, this many
+    look at the middles of its pixels, and it comes back as it was. More would only blur it. pictures is what
+    check_pictures returned."""
+    sides, painted = set(), False
+    for part in model.parts:
+        painted |= way in ("colour", "clear") and "COLOR_0" in part.primitive["attributes"]
+        for info in _pictures(model, part, way):
+            if _way(model, part, info) is None:
+                continue
+            if glb._layer(info) or "KHR_texture_transform" in info.get("extensions", {}):
+                return most
+            sides |= {max(length / size, 1) for length in pictures[info["index"]][0]}
+    # Triangles side by side can have colours of their own at the corners. Without a picture nothing gets blurred, so
+    # all passes make a smooth border of them.
+    side = max(sides, default=most if painted else 1)
+    return min(int(side), most) if len(sides) < 2 and side in (1, 2, 4) else most
+
+
+def crossed(model, drawn, flat, size, looks):
+    """The pixels in which these passes meet parts that look different, rows from the top, or None where there are none.
+
+    There a single pass would leave a border of steps."""
+    kinds = np.repeat(_drawn_looks(model), [len(part.corners) for part in model.parts])[drawn].astype(np.int32)
+    if not np.ptp(kinds):
+        return None
+    low, high = np.full((size, size), len(model.parts), np.int32), np.full((size, size), -1, np.int32)
+    for look in looks:
+        for number, x, y in unwrap._cover(flat * size + look.move - 0.5):
+            np.minimum.at(low, (size - 1 - y, x), kinds[number])
+            np.maximum.at(high, (size - 1 - y, x), kinds[number])
+    return high > low if (high > low).any() else None
+
+
 def picture_looks(side):
     """The passes of a map that only takes over values: side times side, evenly in the pixel, one ray in the middle."""
     steps = [(k + 0.5) / side - 0.5 for k in range(side)]
@@ -1008,14 +1083,19 @@ def _fill_from(small, rows, there, how):
         np.copyto(rows[strip], part.repeat(2, 0).repeat(2, 1)[:high, :wide], where=~there[strip][:, :, None])
 
 
-def maps(thing, size, margin, clear, plain, looks, rays):
+def maps(thing, size, margin, clear, plain, looks, rays, occlusion, borders=None):
     """The finished maps one after the other: a name and 8 bits a value.
 
-    clear and plain are what dress returns, looks the passes of all maps but the shade, and rays its number of rays."""
+    clear and plain are what dress returns, looks the passes of each way out but the shade, and rays the number of rays
+    of the shade, 0 without a fresh one. occlusion is the setting. borders are the pixels, if any, that take the average
+    of looks["borders"] instead."""
     def drawn(way, how="plain", weight=None):
         if way in plain:
             return np.full((size, size, 3), _bytes(plain[way], how)), np.ones((size, size), bool)
-        return draw(thing, way, size, looks, how=how, weight=weight)
+        rows, there = draw(thing, way, size, looks[way], how=how, weight=weight)
+        if borders is not None and len(looks[way]) < len(looks["borders"]):
+            rows[borders] = draw(thing, way, size, looks["borders"], how=how, weight=weight)[0][borders]
+        return rows, there
 
     def colour():
         rows, there = drawn("colour", "light", "clear" if clear and "clear" not in plain else None)
@@ -1032,13 +1112,22 @@ def maps(thing, size, margin, clear, plain, looks, rays):
     yield "base_color", colour()
     values, there = drawn("values")
     fill(values, grow(values, there, margin))
+    yield "occlusion", _occlusion(thing, size, margin, None if occlusion == "none" else values[:, :, 0], rays)
+    yield "roughness", values[:, :, 1]
+    yield "metallic", values[:, :, 2]
+
+
+def _occlusion(thing, size, margin, own, rays):
+    """The finished occlusion: the darker of own, a map or None, and of a fresh shade if there are rays for one."""
+    if own is None:
+        own = np.full((size, size), 255, np.uint8)
+    if not rays:
+        return own
     shade, there = draw(thing, "shade", size, shade_looks(rays), "DIFFUSE")
     shade = shade[:, :, :1]
     fill(shade, grow(shade, there, margin))
     # The darker one: a picture of the file mostly holds the same shade already, and twice would be too dark.
-    yield "occlusion", np.minimum(values[:, :, 0], shade[:, :, 0])
-    yield "roughness", values[:, :, 1]
-    yield "metallic", values[:, :, 2]
+    return np.minimum(own, shade[:, :, 0])
 
 
 def _numbers(rows, how):

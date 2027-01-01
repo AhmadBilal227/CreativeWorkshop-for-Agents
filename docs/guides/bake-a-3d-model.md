@@ -38,10 +38,13 @@ a GLB.
 
 ## Layout
 
-- `--layout auto` keeps the model's own layout if every surface has its own place in it. It makes a new one if a part
-  has no layout, if surfaces share a place, have no area in it or lie outside the picture, as with a repeating
-  picture, if the layout is smaller than a pixel, or if a picture for the maps is turned, moved or scaled, or uses
-  another layout.
+- `--layout auto` keeps the model's own layout if every surface has room on it and none shares a pixel with one that
+  looks different. Mirrored halves on one place look the same, so they stay, and a picture that is turned, repeats or
+  uses another layout is no reason for a new one. A picture that lies on the kept layout
+  as it is and has the size of the maps comes back pixel by pixel.
+  `auto` makes a new layout if a part has none, if a corner lies outside the picture, if a surface has no area in it, if
+  the layout is smaller than a pixel, if surfaces that look different share pixels, or if the surfaces of the layout add
+  up to more than 16 times the picture.
 - `--layout keep` is for pieces that lie on each other on purpose, such as mirrored halves. They share their pixels: the
   surface drawn last gives the value, and all of them show it. It is refused if a part has no layout, if a corner lies
   outside the picture, or if the surfaces of the layout add up to more than 16 times the picture.
@@ -55,14 +58,15 @@ a GLB.
 `bin/cw run` prints a warning in these cases. The files are made all the same.
 
 - **The model's own layout was replaced**, and why. The maps fit the new layout, so there is nothing to do, unless you
-  have pictures outside the file that were made for the old one. If the warning offers `keep`, that works as well.
+  have pictures outside the file that were made for the old one.
 - **A part gets many times fewer pixels than its own colour picture has for it.** A large old picture, or one that
   repeats, loses its fine detail in the maps. Choose the size that the warning names, if it names one. It is an
   estimate: with a wide `--gap`, 2048 may turn out too small and 4096 be needed.
 - **Pieces are too small for a pixel**, with their share of the surface. They may show the colour around them. Choose a
   larger `--size`, up to 4096.
-- **Pixels are used by parts with different materials.** This comes only with `keep`. Where such parts share a place,
-  all show the look of one of them. Choose `auto` or `new`.
+- **Pixels are used by surfaces that look different there**, in their materials, in the colours of their corners or in
+  the places of their pictures. This comes only with `keep`. Where such surfaces share a place, all show the look of one
+  of them. Choose `auto` or `new`.
 
 ## Occlusion
 

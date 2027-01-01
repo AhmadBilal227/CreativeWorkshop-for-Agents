@@ -13,6 +13,7 @@ from glb import Unreadable
 LAYOUT = "Layout"           # the name of the new texture coordinates
 ANGLES = {"few": 80, "medium": 66, "many": 45}       # how far a surface may bend, in degrees, before it is cut
 CELLS = 4_000_000           # of the grid on which pieces that lie on themselves are found
+MOST_OUTLINES = 256         # pieces that are packed by their outline: the more there are, the less that wins
 
 
 class Shape:
@@ -290,6 +291,52 @@ def _fit(boxes, size, gap):
             if places is not None:
                 return scale, places
     return found
+
+
+def pack(shape, copy, flat, size, gap, outlines):
+    """Set the pieces closer with Blender's packer. Returns the fullest layout of the same pieces, or flat itself.
+
+    copy, flat and gap are what lay_out returned. To pack the boxes of the pieces takes no time. To pack their outlines
+    can take many seconds, even for four, so that is tried only on request and where the boxes are rather empty."""
+    label = shape.pieces(flat)[0]
+    count = label.max() + 1
+    low, high = _boxes(flat, label)
+    half = gap / 2 / size           # Blender leaves the margin on both sides of a piece
+    found = [_repack(copy, flat, "AABB", "FRACTION", half)]
+    if outlines and count <= MOST_OUTLINES and 0 < used(flat) < 0.75 * (high - low).prod(1).sum():
+        # FRACTION keeps the gap exactly, but is many times slower here. ADD lets the margin grow with the pieces, so
+        # the gap comes out too wide. The second margin is smaller by that, less a hair since the growth varies.
+        margin = half
+        for _ in range(2):
+            new = _repack(copy, flat, "CONCAVE", "ADD", margin)
+            grown = math.sqrt(used(new) / used(flat))
+            kept = margin * 2 * size * grown
+            if kept >= gap - 0.01:
+                found.append(new)
+                # What is too wide lies about sqrt(count) times beside each other, across and down. Where that is less
+                # than the hundredth that has to be won, a second call is not worth its time.
+                if 2 * math.sqrt(count) * (kept - gap) / size < 0.01:
+                    break
+            margin = half / grown * 1.005
+    best = flat
+    for new in found:
+        if used(new) > 1.01 * used(best) and new.min() >= 0 and new.max() <= 1:
+            best = new
+    return best
+
+
+def _repack(copy, flat, how, method, margin):
+    """The places of flat after one call of Blender's packer, which turns the pieces and makes all larger alike."""
+    layer = copy.data.uv_layers[LAYOUT]
+    _write(layer.uv, "vector", flat)
+    copy.data.uv_layers.active = layer
+    _only(copy)
+    bpy.context.scene.tool_settings.use_uv_select_sync = True       # what is selected in the mesh is what is packed
+    bpy.ops.object.mode_set(mode="EDIT")
+    bpy.ops.mesh.select_all(action="SELECT")
+    bpy.ops.uv.pack_islands(shape_method=how, margin_method=method, margin=margin)
+    bpy.ops.object.mode_set(mode="OBJECT")
+    return _read(copy.data.uv_layers[LAYOUT].uv, "vector", np.float32, 2).astype(np.float64).reshape(-1, 3, 2)
 
 
 def _read(rows, name, kind, width=1):

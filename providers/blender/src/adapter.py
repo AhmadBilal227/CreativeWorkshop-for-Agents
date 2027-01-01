@@ -177,7 +177,9 @@ def bake_model(path, settings, out_dir):
     size = settings["size"]
     _load_blender()
     import bake         # needs Blender
-    bpy.ops.wm.read_factory_settings(use_empty=True)
+    import glb
+    if not glb.is_gltf(path):       # Blender opens it
+        bpy.ops.wm.read_factory_settings(use_empty=True)
     with tempfile.TemporaryDirectory(dir=out_dir) as work:
         with _damaged():
             model, shape, faces = _read_model(path, work, bake.check_files)
@@ -185,28 +187,34 @@ def bake_model(path, settings, out_dir):
             if not bake._is_drawn(model, shape).any():
                 raise _no_surfaces()
             pictures = bake.check_pictures(model)
+            bpy.ops.wm.read_factory_settings(use_empty=True)        # not before: a refusal above needs no scene
             flat, places, gap, props = _choose_layout(model, shape, settings)
             if props["layout"] == "new":        # with a kept one the writer reads no other picture
                 model.vet_moving(baked=True)
             drawn, spots = bake.without_lines(model, shape, flat)
             thing, order, meshes = bake.stage(model, drawn, spots)
             clear, plain = bake.dress(meshes, order, model, drawn, work, settings["near"], settings["reach"])
-        looks = bake.picture_looks(bake.PASSES[settings["quality"]])
-        # Blender draws a pixel even for a point, but then no check could find a bad bake. The passes look beside the
-        # middles of the pixels, so a surface can also lie between all points where they look.
-        if not (bake.covers(spots, size, bake.INSET).any() and any(
-                bake.covers(spots + np.divide(look.move, size), size, bake.INSET).any() for look in looks)):
+        most = bake.PASSES[settings["quality"]]
+        sides = {way: bake.passes(model, pictures, size, way, most) if props["layout"] == "kept" else most
+                 for way in ("colour", "clear", "values") if way not in plain}
+        looks = {way: bake.picture_looks(side) for way, side in {**sides, "borders": most}.items()}
+        # Blender draws a pixel even for a point, but then no check could find a bad bake.
+        if not bake.meets(spots, size, looks["borders"]):
             raise Stop("model.nothing-to-draw", "no surface of this model is large enough for a pixel of the maps",
                        "choose a larger size, or export it again as a mesh"
                        + (", or choose the layout auto or new" if settings["layout"] == "keep" else ""))
-        rays = bake.RAYS[settings["quality"]]
+        borders = None
+        if min(sides.values(), default=most) < most:
+            borders = bake.crossed(model, drawn, spots, size, looks["borders"])
+        rays = bake.RAYS[settings["quality"]] if settings["occlusion"] == "bake" else 0
         files, kept = {}, {}
-        for name, rows in bake.maps(thing, size, max(1, gap // 2), clear, plain, looks, rays):
+        for name, rows in bake.maps(thing, size, max(1, gap // 2), clear, plain, looks, rays, settings["occlusion"],
+                                    borders):
             files[name] = _as_png(rows)         # at once, since the numbers of all maps together take much memory
             if name != "base_color":
                 kept[name] = rows
         tiny, share = bake.tiny(model, shape, drawn, flat, size)
-        notes = [_replaced(model, shape, settings, props), _mixed(model, drawn, spots, settings),
+        notes = [_replaced(model, settings, props), _mixed(model, drawn, spots, settings),
                  _blurred(bake.detail(model, drawn, spots, pictures), size), _too_small(tiny, share, size)]
         notes = [note for note in notes if note]        # the other values of the reply are not printed
         packed = _as_png(np.dstack([kept[name] for name in ("occlusion", "roughness", "metallic")]))
@@ -230,7 +238,7 @@ def bake_model(path, settings, out_dir):
 
 
 def _choose_layout(model, shape, settings):
-    """The file's own first layout or a new one, as the setting says: auto keeps a clean one.
+    """The file's own first layout or a new one, as the setting says: auto keeps one that serves.
 
     Returns the places from the bottom left, those that go into the file for each part, the gap and what to report."""
     import bake
@@ -238,7 +246,7 @@ def _choose_layout(model, shape, settings):
     size, keep = settings["size"], settings["layout"] == "keep"
     flat, found = None, "a new layout was asked for"
     if settings["layout"] != "new":
-        flat, found = bake.own_layout(model, shape, size, keep)
+        flat, found = bake.own_layout(model, shape, size, keep, bake.PASSES[settings["quality"]])
     if flat is not None:        # the file's own numbers for every corner, so that no point is split
         places = [model.spots(part, {})[part.corners] for part in model.parts]
         pieces = int(shape.pieces(flat)[0].max()) + 1
@@ -249,31 +257,35 @@ def _choose_layout(model, shape, settings):
     if flat is None:
         raise Stop("model.too-many-pieces", "this model falls into too many pieces for maps of this size",
                    "choose a larger size")
+    # no two pieces should share a pixel now, but the reply tells what is and not what should be
+    shared = bake.shared_pixels(flat, size)
+    # outlines can take many seconds, so only the slowest quality waits for them
+    fuller = unwrap.pack(shape, copy, flat, size, gap, outlines=settings["quality"] == "finest")
+    if fuller is not flat:
+        again = bake.shared_pixels(fuller, size)
+        if again <= shared:         # the pieces are counted again, and not trusted to be the same
+            flat, shared, pieces = fuller, again, int(shape.pieces(fuller)[0].max()) + 1
     bpy.data.meshes.remove(copy.data)       # the bake has an object of its own
     places = shape.every(flat) * (1, -1) + (0, 1)       # glTF counts from the top
     places = np.split(places, np.cumsum([len(part.corners) for part in model.parts])[:-1])
-    # no two pieces should share a pixel now, but the reply tells what is and not what should be
-    return flat, places, gap, {"pieces": pieces, "layout": "new", "shared_pixels": bake.shared_pixels(flat, size),
-                               "reason": found, "gap": gap}
+    return flat, places, gap, {"pieces": pieces, "layout": "new", "shared_pixels": shared, "reason": found, "gap": gap}
 
 
-def _replaced(model, shape, settings, props):
+def _replaced(model, settings, props):
     """What to say when the model's own layout was not kept, or None."""
-    import bake
     # A model without any layout has lost nothing, and with new the user asked for it.
     if (settings["layout"] != "auto" or props["layout"] != "new"
             or not any("TEXCOORD_0" in part.primitive["attributes"] for part in model.parts)):
         return None
-    return (f"the model's own layout was replaced: {props['reason']}"
-            + "; to use the layout as it is, choose keep" * bake.can_be_kept(model, shape, settings["size"]))
+    return f"the model's own layout was replaced: {props['reason']}"
 
 
 def _mixed(model, drawn, spots, settings):
-    """What to say when a layout kept on request puts parts with different materials on the same pixels, or None."""
+    """What to say when a layout kept on request puts surfaces that look different on the same pixels, or None."""
     import bake
     mixed = bake.mixed_pixels(model, drawn, spots, settings["size"]) if settings["layout"] == "keep" else 0
-    return (bake._count(mixed, "pixel is", "pixels are") + " used by parts with different materials, so a part can show"
-            " the look of another; choose the layout auto or new") if mixed else None
+    return (bake._count(mixed, "pixel is", "pixels are") + " used by surfaces that look different there, so one can"
+            " show the look of another; choose the layout auto or new") if mixed else None
 
 
 def _blurred(parts, size):

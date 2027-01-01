@@ -25,6 +25,13 @@ GLASS = "KHR_materials_transmission"
 LAMP = "KHR_materials_emissive_strength"
 MOST_POWER = float(np.finfo(np.float32).max)        # of a lamp: other programs read it as a number of 32 bits
 
+# What the format says where a material is silent, so saying it as well sets no material apart.
+SILENT = {"alphaMode": "OPAQUE", "doubleSided": False, "alphaCutoff": 0.5, "emissiveFactor": [0, 0, 0], "extras": {}}
+# In what two materials can differ after a bake, in words for the user. An extension has its own name.
+WORDS = {"alphaCutoff": "where a cut-out is cut", "doubleSided": "one- or two-sided",
+         "normalTexture": "bumps that stay on their old layout", "emissiveTexture": "the glow",
+         "emissiveFactor": "the glow", LAMP: "the glow", "extras": "notes"}
+
 # What a material says about its surface besides its colour. With glossy, the old kind of material, rough and shine tell
 # how glossy it is instead. shine and shade point to pictures or are None, cutoff is None unless it cuts holes.
 # passes is the share of the light that goes through it as through glass, and glass a picture for that or None.
@@ -315,6 +322,15 @@ class Model:
                     found.add(pointer[len(start):])
         return found
 
+    def _pointed(self, value=""):
+        """The numbers of the materials that a movement, a graph of clicks or an extension names in a path.
+
+        Each goes on changing just that material. A graph can hold {a name} there and fill the number in later, so then
+        it may be any. With value, such as /emissiveFactor, only a path to that value counts."""
+        told = json.dumps([self.json.get(name) for name in ("animations", "extensions", "nodes", "scenes")])
+        found = set(re.findall(r'/materials/(?:(\d+)|\{[^/"]*)' + value, told))       # "" for {a name}
+        return {number for number in range(len(self.json["materials"])) if "" in found or str(number) in found}
+
     def lamp(self, part):
         """How the glow of a part is shared out between its map and its material: (light, factor, power).
 
@@ -495,7 +511,7 @@ class Model:
             raise Unreadable("this model points to a sampler that is not in it")
 
     def write(self, path, places, picture, packed=None, kept=False, bumps=None, glow=None, tangents=None,
-              stays=({}, {})):
+              stays=({}, {}), merge=False):
         """Save as GLB. places holds the new texture coordinates of the corners of each part, picture is a PNG file.
 
         packed is a PNG file as well: occlusion in red, roughness in green, metallic in blue. With it, the layouts of
@@ -508,7 +524,11 @@ class Model:
         their old bumps, and of those that keep their old glow, None for the parts that name no material.
 
         tangents says for each part what becomes of its directions of the bumps: new rows (n, 3, 4) for the corners of
-        its triangles, None to keep those of the file, or False to leave them out."""
+        its triangles, None to keep those of the file, or False to leave them out.
+
+        merge gives parts whose materials say the same afterwards one material. For that each gets all the maps, where a
+        plain part has flat bumps and a black glow. Returns how many materials the parts have, and with merge in what
+        those of one kind still differ, in words."""
         model = self.json
         before = len(model.setdefault("bufferViews", []))
         model.setdefault("materials", []), model.setdefault("textures", []), model.setdefault("images", [])
@@ -522,11 +542,17 @@ class Model:
                 model["images"].append({"mimeType": "image/png", "bufferView": self._add(content)})
                 model["textures"].append({"source": len(model["images"]) - 1, "sampler": len(model["samplers"]) - 1})
         look, pack, *others = new
-        layers, again = self._dress(look, pack, kept, *others, stays)
+        # A part that has had no bumps so far has directions that nobody has read, so they may be broken.
+        unread = [merge and bumps is not None and part.primitive.get("material") not in stays[0]
+                  and self.matter(part).bumps is None for part in self.parts]
+        layers, again = self._dress(look, pack, kept, *others, stays, merge)
+        shown = {part.primitive["material"] for part in self.parts}
+        left = self._merge(shown) if merge else (len(shown), [])
         old = set()
-        for part, spots, turned in zip(self.parts, places, tangents or (None,) * len(self.parts), strict=True):
+        for part, spots, turned, drop in zip(self.parts, places, tangents or (None,) * len(self.parts), unread,
+                                             strict=True):
             old.update(self._rewrite(part, spots, layers, again.get(id(part.primitive), ()), kept, packed is not None,
-                                     turned))
+                                     False if drop and turned is None else turned))
         # An unfamiliar extension may still refer to an original accessor by number.
         known = all(_known(name) for name in model.get("extensionsUsed", []))
         if known:
@@ -536,24 +562,28 @@ class Model:
                     model["accessors"][number].pop(key, None)
             _drop_pictures(model)
         self._save(path, keep=0 if known else before)
+        return left
 
-    def _new_pictures(self, look, pack, bumps, glow, stays):
+    def _new_pictures(self, look, pack, bumps, glow, stays, merge=False):
         """What _paint is to put into each shown material, by its number, or None for the parts that name none.
 
         This is asked for all of them before the first is painted, since painting overwrites what it reads."""
-        new = {}
+        new, later = {}, self._pointed("/emissiveFactor") if merge else ()
         for number, part in {part.primitive.get("material"): part for part in self.parts}.items():
-            bumpy = bumps is not None and number not in stays[0] and self.matter(part).bumps is not None
-            light = glow is not None and number not in stays[1]
-            new[number] = look, pack, bumps if bumpy else None, (glow, *self.lamp(part)) if light else None
+            bumpy = bumps is not None and number not in stays[0] and (merge or self.matter(part).bumps is not None)
+            lamp = self.lamp(part) if glow is not None and number not in stays[1] else None
+            # Black in the map, so its strength would change nothing. But a lamp that a click turns on would stay dark.
+            if merge and lamp and not any(lamp[0]) and number not in later:
+                lamp = (1, 1, 1), (1, 1, 1), None if self.matter(part).power is None else 1
+            new[number] = look, pack, bumps if bumpy else None, (glow, *lamp) if lamp else None
         return new
 
-    def _dress(self, look, pack=None, kept=False, bumps=None, glow=None, stays=({}, {})):
+    def _dress(self, look, pack=None, kept=False, bumps=None, glow=None, stays=({}, {}), merge=False):
         """Put the new pictures into the materials by their numbers: look has the colour, the others may be None.
 
         Returns the new number of each old layout that is kept, and more numbers for the old first one (see _settle)."""
         model = self.json
-        materials, new = model["materials"], self._new_pictures(look, pack, bumps, glow, stays)
+        materials, new = model["materials"], self._new_pictures(look, pack, bumps, glow, stays, merge)
         own = [part.primitive for part in self.parts]
         first, plain = {id(primitive) for primitive in own}, None
         for primitive in own:
@@ -567,16 +597,18 @@ class Model:
         # The look that the file opens with is painted, also when it is chosen by its name.
         choices = [choice for primitive in own for choice in primitive.get("extensions", {}).get(VARIANTS, {}).get("mappings", [])
                    if choice["material"] != primitive["material"]]
-        others = {primitive["material"] for mesh in model["meshes"] for primitive in mesh["primitives"]
-                  if id(primitive) not in first and "material" in primitive}
+        # Lines and points are not baked, so they keep their old look, and each of their variants does.
+        lines = [holder for mesh in model["meshes"] for primitive in mesh["primitives"] if id(primitive) not in first
+                 for holder in (primitive, *_choices(primitive))]
+        others = {holder.get("material") for holder in lines}
         before = {number: copy.deepcopy(materials[number]) for number in shown | {choice["material"] for choice in choices}}
         for number in sorted(shown):
             _paint(materials[number], *new[number])
         moved = {number: _moving(materials[number], look) for number in shown}
         # A material that lines, points or another variant use as well needs a copy that still has its own colour.
-        for primitive in (primitive for mesh in model["meshes"] for primitive in mesh["primitives"]):
-            if id(primitive) not in first and primitive.get("material") in shown & others:
-                primitive["material"] = self._copy(before, primitive["material"], "kept")
+        for holder in lines:
+            if holder.get("material") in shown:
+                holder["material"] = self._copy(before, holder["material"], "kept")
         for choice in choices:
             number = choice["material"]
             if number in shown | others:
@@ -592,6 +624,41 @@ class Model:
             info["texCoord"] = layers[_layer(info)]
             turn.pop("texCoord", None)
         return layers, {}
+
+    def _merge(self, shown):
+        """Give the parts whose materials say the same one material, so that a program can draw them together.
+
+        shown holds the numbers of the materials of all parts, which have their new pictures. Returns how many of them
+        are left, and in what those of one kind differ, in words. Solid, cut out, see-through and glass are kinds that
+        nobody expects in one material, so nothing is said of those."""
+        model = self.json
+        materials, first, into, kinds, pointed = model["materials"], {}, {}, {}, self._pointed()
+        for number in sorted(shown):
+            material = materials[number]
+            rest = _rest(material)
+            if number in pointed:       # the movement or the click may change no other part
+                rest |= {("a movement", number)}
+            into[number] = first.setdefault(rest, number)
+            if into[number] == number:
+                kind = material.get("alphaMode") or "OPAQUE", GLASS in material.get("extensions", {})
+                kinds.setdefault(kind, []).append(rest)
+            else:
+                materials[into[number]]["name"] = "baked"
+        # An extension that is not known here may name a material by its number, as a path does. Then no number may
+        # change, and the materials that nothing uses any more stay in the list.
+        fixed = pointed or not all(_known(name) for name in model.get("extensionsUsed", []))
+        left = [number for number in range(len(materials)) if fixed or into.get(number, number) == number]
+        now = {number: place for place, number in enumerate(left)}
+        for primitive in (primitive for mesh in model["meshes"] for primitive in mesh["primitives"]):
+            for holder in (primitive, *_choices(primitive)):
+                number = holder.get("material")
+                if number is not None:
+                    holder["material"] = now[into.get(number, number)]
+        model["materials"] = [materials[number] for number in left]
+        words = set()
+        for rests in kinds.values():
+            words |= {word for word, *_ in frozenset().union(*rests) - rests[0].intersection(*rests)}
+        return len(first), sorted(words)
 
     def _settle(self, moved):
         """Make room for the new first layout and leave all others under their numbers.
@@ -774,6 +841,11 @@ def _triangles(order, mode):
     return corners[(a != b) & (b != c) & (a != c)]       # strips jump with triangles that have no surface
 
 
+def _choices(primitive):
+    """The other looks of a primitive, each with the number of its material."""
+    return ((primitive.get("extensions") or {}).get(VARIANTS) or {}).get("mappings") or []
+
+
 def _slots(material):
     """Each place where a material holds its colour: the object, the name of the picture and of the plain colour."""
     old = material.get("extensions", {}).get(OLD_KIND)
@@ -810,6 +882,24 @@ def _paint(material, look, pack=None, bumps=None, glow=None):
 
 def _slot(material):
     return next(_slots(dict(material)))
+
+
+def _rest(material):
+    """What a material says without its name: two that say the same can be one.
+
+    Each thing is told as the word for it, its place in the material and its value as text. Left out is what only
+    repeats the format."""
+    rest = json.loads(json.dumps(material), parse_float=lambda text: _whole(float(text)))       # 1.0 is 1
+    rest.pop("name", None)
+    if rest.get("alphaMode") != "MASK":
+        rest.pop("alphaCutoff", None)       # nothing is cut
+    extensions = rest.pop("extensions", {})
+    if extensions.get(LAMP) in ({}, {"emissiveStrength": 1}):
+        del extensions[LAMP]
+    said = [(WORDS.get(key, "their values"), key, value) for key, value in rest.items()
+            if value not in (None, SILENT.get(key))]
+    said += [(WORDS.get(name, name), f"extensions/{name}", value) for name, value in extensions.items()]
+    return frozenset((word, key, json.dumps(value, sort_keys=True)) for word, key, value in said)
 
 
 def _named(info):

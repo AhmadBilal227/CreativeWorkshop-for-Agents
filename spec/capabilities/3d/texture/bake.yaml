@@ -8,8 +8,9 @@ outputs:
   maps: { type: Archive, description: "a ZIP with base_color.png, occlusion.png, roughness.png and metallic.png" }
 settings:
   size:    { type: integer, minimum: 128, maximum: 4096, default: 1024, description: "width and height of each map in pixels" }
-  layout:  { type: string, enum: [auto, keep, new], default: auto, description: "auto keeps the model's own layout when it is clean and makes a new one otherwise; keep uses it as it is, or stops where it cannot be used; new always makes one" }
+  layout:  { type: string, enum: [auto, keep, new], default: auto, description: "auto keeps the model's own layout where every surface has room on it and none shares a pixel with one that looks different, and makes a new one otherwise; keep uses it as it is, or stops where it cannot be used; new always makes one" }
   gap:     { type: integer, minimum: 1, maximum: 64, default: 16, description: "pixels between two pieces of a new layout, fewer where there is no room for them; the margin drawn around each piece is half of it, with a kept layout as well" }
+  occlusion: { type: string, enum: [bake, keep, none], default: bake, description: "bake makes a fresh soft shade, and where the model brings its own the darker of the two counts; keep takes only the model's own; none leaves it to the program that shows the model. The shade takes most of the time of a run, so keep and none are more than twice as fast" }
   quality: { type: string, enum: [draft, fast, clean, finest], default: clean, description: "how smooth the occlusion is; each level uses four times as many rays as the one before; most models need no more than clean, and finest takes about four times as long as clean for the occlusion" }
   reach:   { type: number, minimum: 0.01, maximum: 1, default: 0.1, description: "how far the occlusion looks for nearby surfaces, as a share of the model's size; the shade fades out over this distance" }
   near:    { type: number, minimum: 0, maximum: 0.01, default: 0.0001, description: "parts closer together than this share of the model's size do not shade each other, as with decals and painted lines" }
